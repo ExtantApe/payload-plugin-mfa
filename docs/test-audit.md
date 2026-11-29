@@ -1,5 +1,31 @@
 # Test audit
 
+## 2026-11-29: the holder's cancel link
+
+Promises from the README's Cancel lines, each mapped to `test/recovery.test.ts > the holder's cancel link` (9 tests, 48 for recovery, 146 in the suite), on real Payload 3.92 and in-memory MongoDB. The endpoint handlers are called directly with a local request. Nothing else is mocked.
+
+| Promise | Test |
+| --- | --- |
+| Refuses to start without `cancelLink`, or with one that isn't a function | `setup > adds its collection only…` |
+| In the first notice, for both routes | `… > comes in the first notice…` |
+| Only the hash is stored; no event carries the token | `… > keeps only the token's hash…` |
+| Opening the page changes nothing, however often; a malformed token isn't put in the page; only the button cancels | `… > changes nothing when the page is opened…` |
+| Stops one recovery and its link; no session, no cookie, no change to state or sessions; other recoveries untouched; the account can ask again | `… > stops that one recovery and grants nothing else…` |
+| Reset first says `finished`, cancel first stops the link, both at once agree with what happened | `… > settles a cancel racing the reset link…` |
+| Wrong, used, expired and declined links answer `expired`, with the same page | `… > answers a wrong, a used and an expired link…` |
+| 10 tries per address, then `tooMany` (429 on the page); a site limiter that throws or answers loosely refuses | `… > is limited per address…` |
+| Record, approver's message and event; nothing to tell while open; the cancel stands when mail and log fail | `… > is recorded, and the approver…` |
+| No API query on the hash, signed in or not | `… > refuses any API query on the token's hash` |
+
+### Mutation check
+
+Each guard was removed in turn by a script that restores the file, and the cancel tests run. 13 of 13 caught: hashing the token, GET calling the cancel, the cancel link in each of the two first notices, a cancel ending sessions, the status condition on the write, the expiry condition, clearing the hash once used, the limiter call, a limiter that fails open, the event, the approver's message, and the collection's read access.
+
+### Gaps skipped, and why
+
+- **The page in a real browser or behind a real mail scanner.** The handlers are tested directly; GET does no lookup at all.
+- **The default English `canceled` message through `payload.sendEmail`.** Same plumbing as the other messages; every test uses `send`.
+
 ## 2026-11-29: recovery
 
 Promises from the README's Recovery section and the changelog, each mapped to `test/recovery.test.ts` (39 tests, 137 in the suite), on the same real Payload 3.92 and in-memory MongoDB. Nothing is mocked. The site's `send` and `onEvent` in the test config can be switched to throw.
@@ -55,7 +81,7 @@ Added in review (2026-11-29), each removed in turn by a script that restores the
 ### For the lead
 
 - Recovery has been run only on MongoDB, and one recovery per account rests on the unique index on `liveKey`. The README says so.
-- The holder has no way to cancel a recovery they didn't ask for, other than telling staff.
+- The holder has no way to cancel a recovery they didn't ask for, other than telling staff. (Added since: the cancel link, above.)
 
 ## 2026-11-26: the built-in limiter's race, found by the 0.2.0 release run
 

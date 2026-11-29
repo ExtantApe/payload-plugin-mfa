@@ -1,9 +1,9 @@
 import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
-import { buildConfig, getPayload, type Payload } from 'payload'
+import { buildConfig, createLocalReq, getPayload, type Endpoint, type Payload, type PayloadRequest } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
-import { afterPasswordReset, approveRecovery, codeFor, confirm, declineRecovery, isOnFor, listRecoveries, mfa, passwordResetAllowed, requestRecovery, resetFor, signIn, start, statusFor, useRecovery, type MfaEvent, type RecoveryMessage } from '../src/index.js'
+import { afterPasswordReset, approveRecovery, cancelRecovery, codeFor, confirm, declineRecovery, isOnFor, listRecoveries, mfa, passwordResetAllowed, requestRecovery, resetFor, signIn, start, statusFor, useRecovery, type MfaEvent, type RecoveryMessage } from '../src/index.js'
 import { optionsOf } from '../src/core.js'
 
 /**
@@ -15,7 +15,7 @@ const SECRET = 'a-made-up-app-secret-for-tests-only-0123456789'
 const PW = 'correct-horse-battery'
 let payload: Payload
 let mongo: MongoMemoryReplSet
-const mail: { kind: RecoveryMessage['kind']; to: string | null; link?: string; approver?: string | null }[] = []
+const mail: { kind: RecoveryMessage['kind']; to: string | null; link?: string; cancel?: string; approver?: string | null; account?: string }[] = []
 const events: MfaEvent[] = []
 const hookSaw: Record<string, unknown>[] = []
 let mailOff = false
@@ -86,6 +86,7 @@ beforeAll(async () => {
       mfa({
         requiredFor: ({ user }) => ['staff', 'admin'].includes((user as unknown as U).role),
         issuer: 'Test site',
+        endpoint: true,
         clientAddress: (req) => ((req.context as { testAddress?: string } | undefined)?.testAddress ?? null),
         onEvent: (e) => {
           if (logOff === e.type) throw new Error('the log is down')
@@ -93,6 +94,7 @@ beforeAll(async () => {
         },
         recovery: {
           link: (token) => `https://example.com/recover/${token}`,
+          cancelLink: (token) => `https://example.com/recover/cancel/${token}`,
           after: (work) => {
             if (hold) held.push(work)
             else pending.push(work())
@@ -115,7 +117,7 @@ beforeAll(async () => {
           },
           send: async (m) => {
             if (mailOff) throw new Error('email is off')
-            mail.push({ kind: m.kind, to: m.to, link: m.link, approver: m.approver })
+            mail.push({ kind: m.kind, to: m.to, link: m.link, cancel: m.cancel, approver: m.approver, account: String(m.account.id) })
           },
         },
       }),
@@ -141,15 +143,17 @@ describe('setup', () => {
   it('adds its collection only when recovery is set, and refuses to start without a link or with odd hours', () => {
     const slugs = (out: unknown) => (out as { collections: { slug: string }[] }).collections.map((c) => c.slug)
     expect(slugs(mfa()(base as never))).not.toContain('mfa-recoveries')
-    expect(slugs(build({ link: () => 'https://example.com' })())).toContain('mfa-recoveries')
+    expect(slugs(build({ link: () => 'https://example.com', cancelLink: () => 'https://example.com' })())).toContain('mfa-recoveries')
     expect(build({})).toThrow(/link/)
+    expect(build({ link: () => '' })).toThrow(/cancelLink/)
+    expect(build({ link: () => '', cancelLink: 'https://example.com' })).toThrow(/cancelLink/)
     expect(build({ link: 'https://example.com' })).toThrow(/link/)
-    expect(build({ link: () => '', canApprove: true })).toThrow(/canApprove/)
-    for (const key of ['approveWithinHours', 'linkHours', 'enrollHours']) for (const bad of [0, -1, 337, Number.NaN, '5']) expect(build({ link: () => '', [key]: bad }), `${key}=${String(bad)}`).toThrow(new RegExp(key))
+    expect(build({ link: () => '', cancelLink: () => '', canApprove: true })).toThrow(/canApprove/)
+    for (const key of ['approveWithinHours', 'linkHours', 'enrollHours']) for (const bad of [0, -1, 337, Number.NaN, '5']) expect(build({ link: () => '', cancelLink: () => '', [key]: bad }), `${key}=${String(bad)}`).toThrow(new RegExp(key))
     expect(() => mfa({ limits: { recovery: 0 } })(base as never)).toThrow(/recovery/)
-    expect(build({ link: () => '', after: 'later' })).toThrow(/after/)
-    expect(build({ link: () => '', approverNeedsTwoStep: 'yes' })).toThrow(/approverNeedsTwoStep/)
-    expect(build({ link: () => '' }, { collections: [...base.collections, { slug: 'mfa-recoveries', fields: [] }] })).toThrow(/already exists/)
+    expect(build({ link: () => '', cancelLink: () => '', after: 'later' })).toThrow(/after/)
+    expect(build({ link: () => '', cancelLink: () => '', approverNeedsTwoStep: 'yes' })).toThrow(/approverNeedsTwoStep/)
+    expect(build({ link: () => '', cancelLink: () => '' }, { collections: [...base.collections, { slug: 'mfa-recoveries', fields: [] }] })).toThrow(/already exists/)
   })
 })
 
@@ -718,6 +722,211 @@ describe('after a password reset', () => {
     expect(await whoIs(kept.token!)).toBeNull()
     expect(eventsFor(u, 'password-reset').at(-1)!.detail).toEqual({ notified: false })
     expect(await reasonOf(afterPasswordReset(payload, { userId: '000000000000000000000000' }))).toBe('notFound')
+  })
+})
+
+describe('the holder’s cancel link', () => {
+  /** The cancel token from the first notice of the account's latest recovery. */
+  const cancelTokenFor = (u: U) => mail.filter((m) => m.to === u.email && m.cancel).at(-1)!.cancel!.split('/').pop()!
+  let spots = 0
+  /** Each call comes from its own made-up address, so the per-address limit stays out of the way unless a test wants it. */
+  const reqFrom = async (address = `192.0.2.${++spots % 250}-${spots}`) => {
+    const req = (await createLocalReq({}, payload)) as PayloadRequest
+    ;(req as { context: Record<string, unknown> }).context = { testAddress: address }
+    return req
+  }
+  const cancel = async (token: unknown, address?: string) => cancelRecovery(payload, { token, req: await reqFrom(address) })
+  const endpoint = (method: 'get' | 'post') => (payload.collections.users!.config.endpoints as Endpoint[]).find((e) => e.path === '/mfa/recovery/cancel' && e.method === method)!
+  const open = async (token: string) => {
+    const req = await reqFrom()
+    ;(req as { searchParams: URLSearchParams }).searchParams = new URLSearchParams({ token })
+    return endpoint('get').handler(req)
+  }
+  const press = async (token: string) => {
+    const req = await reqFrom()
+    ;(req as { headers: Headers }).headers = new Headers({ 'content-type': 'application/x-www-form-urlencoded' })
+    ;(req as unknown as { text: () => Promise<string> }).text = async () => new URLSearchParams({ token }).toString()
+    return endpoint('post').handler(req)
+  }
+
+  it('comes in the first notice of a recovery, whether it waits for an approver or goes straight to the mailbox', async () => {
+    const staff = await locked()
+    await ask(staff)
+    expect(mailFor(staff, 'requested')[0]!.cancel).toMatch(/^https:\/\/example\.com\/recover\/cancel\/[A-Za-z0-9_-]{43}$/)
+    const member = await locked('member')
+    await ask(member)
+    const first = mailFor(member, 'link')[0]!
+    expect(first.cancel).toMatch(/^https:\/\/example\.com\/recover\/cancel\/[A-Za-z0-9_-]{43}$/)
+    expect(first.cancel!.split('/').pop()).not.toBe(first.link!.split('/').pop())
+  })
+
+  it('keeps only the token’s hash, and never puts the token in an event', async () => {
+    const u = await locked()
+    await ask(u)
+    const token = cancelTokenFor(u)
+    const record = (await caseOf(u))!
+    expect(record.cancelHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(JSON.stringify(record)).not.toContain(token)
+    expect(await cancel(token)).toBe('canceled')
+    expect(JSON.stringify(await caseOf(u))).not.toContain(token)
+    expect(JSON.stringify(events)).not.toContain(token)
+  })
+
+  it('changes nothing when the page is opened; only the button cancels', async () => {
+    const u = await locked()
+    await ask(u)
+    const token = cancelTokenFor(u)
+    const before = (await caseOf(u))!
+    const shown = await open(token)
+    expect(shown.status).toBe(200)
+    const html = await shown.text()
+    expect(html).toContain('<form method="post">')
+    expect(html).toContain(`value="${token}"`)
+    expect(shown.headers.get('cache-control')).toBe('no-store')
+    expect(shown.headers.get('referrer-policy')).toBe('no-referrer')
+    // Opened again and again, as a mail scanner would: still open, still cancelable.
+    await open(token)
+    await open(token)
+    expect((await caseOf(u))!).toEqual(before)
+    expect(eventsFor(u, 'recovery-canceled')).toHaveLength(0)
+    // A token that isn't the right shape is never written into the page.
+    expect(await (await open('<script>x</script>')).text()).not.toContain('<script>x')
+    const pressed = await press(token)
+    expect(await pressed.text()).toContain('Reset canceled')
+    expect((await caseOf(u))!.status).toBe('canceled')
+  })
+
+  it('stops that one recovery and grants nothing else: no session, no cookie, no change to the account', async () => {
+    const { u, admin, token } = await approved()
+    const session = await signIn(payload, { email: u.email, password: PW, code: codeFor(u.key, Date.now() + 30_000) })
+    const other = await locked()
+    await ask(other)
+    const stateBefore = await stateOf(u)
+    const sessionsBefore = await sessionIds(u)
+    const pressed = await press(cancelTokenFor(u))
+    expect(pressed.status).toBe(200)
+    expect(pressed.headers.get('set-cookie')).toBeNull()
+    expect((await caseOf(u))!).toMatchObject({ status: 'canceled', linkHash: null })
+    // The reset link it stopped no longer works, and two-step is still on.
+    expect(await useRecovery(payload, { token })).toBe('expired')
+    expect(await isOnFor(payload, u.id)).toBe(true)
+    expect(await stateOf(u)).toEqual(stateBefore)
+    expect(await sessionIds(u)).toEqual(sessionsBefore)
+    expect((await whoIs(session.token!))?.id).toBe(u.id)
+    // Another account's recovery is untouched.
+    expect((await caseOf(other))!.status).toBe('open')
+    expect(admin.id).toBeTruthy()
+    // The account can ask again later.
+    await ask(u)
+    expect((await caseOf(u))!.status).toBe('open')
+  })
+
+  it('settles a cancel racing the reset link with one conditional write, and says which happened', async () => {
+    // The reset first: the cancel says so, and changes nothing.
+    const first = await approved()
+    expect(await useRecovery(payload, { token: first.token })).toBe('done')
+    expect(await cancel(cancelTokenFor(first.u))).toBe('finished')
+    expect((await caseOf(first.u))!.status).toBe('used')
+    expect(eventsFor(first.u, 'recovery-canceled')).toHaveLength(0)
+    // The cancel first: the link no longer works.
+    const second = await approved()
+    expect(await cancel(cancelTokenFor(second.u))).toBe('canceled')
+    expect(await useRecovery(payload, { token: second.token })).toBe('expired')
+    expect(await isOnFor(payload, second.u.id)).toBe(true)
+    // Both at once, several times: exactly one wins, and the answers agree with what happened.
+    for (let i = 0; i < 4; i++) {
+      const { u, token } = await approved()
+      const [used, canceled] = await Promise.all([useRecovery(payload, { token }), cancel(cancelTokenFor(u))])
+      const on = await isOnFor(payload, u.id)
+      if (used === 'done') expect([canceled, on]).toEqual(['finished', false])
+      else expect([used, canceled, on]).toEqual(['expired', 'canceled', true])
+    }
+  })
+
+  it('answers a wrong, a used and an expired link the same way', async () => {
+    const u = await locked()
+    await ask(u)
+    const token = cancelTokenFor(u)
+    expect(await cancel(token)).toBe('canceled')
+    const used = await cancel(token)
+    const v = await locked()
+    await ask(v)
+    await backdate(v, { cancelExpires: new Date(Date.now() - 1000).toISOString() })
+    const expired = await cancel(cancelTokenFor(v))
+    const wrong = await cancel('B'.repeat(43))
+    for (const bad of [undefined, null, '', 'short', { $ne: null }, [token]]) expect(await cancel(bad)).toBe('expired')
+    expect([used, expired, wrong]).toEqual(['expired', 'expired', 'expired'])
+    expect((await caseOf(v))!.status).toBe('open')
+    // The page reads the same for each.
+    const pages = await Promise.all([press(token), press(cancelTokenFor(v)), press('B'.repeat(43))].map(async (p) => (await p).text()))
+    expect(new Set(pages).size).toBe(1)
+    // A declined recovery's link is just as dead.
+    const w = await locked()
+    await ask(w)
+    await declineRecovery(payload, { id: (await caseOf(w))!.id, approver: (await locked('admin')).id })
+    expect(await cancel(cancelTokenFor(w))).toBe('expired')
+  })
+
+  it('is limited per address, and refuses when the limiter can’t answer', async () => {
+    const u = await locked()
+    await ask(u)
+    const token = cancelTokenFor(u)
+    for (let i = 0; i < 10; i++) expect(await cancel('C'.repeat(43), '198.51.100.77')).toBe('expired')
+    expect(await reasonOf(cancel(token, '198.51.100.77'))).toBe('tooMany')
+    expect((await (await (async () => {
+      const req = await reqFrom('198.51.100.77')
+      ;(req as { headers: Headers }).headers = new Headers({ 'content-type': 'application/x-www-form-urlencoded' })
+      ;(req as unknown as { text: () => Promise<string> }).text = async () => `token=${token}`
+      return endpoint('post').handler(req)
+    })()).status)).toBe(429)
+    expect((await caseOf(u))!.status).toBe('open')
+    // A site's own limiter that throws, or answers anything but true, refuses too.
+    const o = optionsOf(payload)
+    for (const limit of [() => { throw new Error('limiter down') }, () => 1 as never, async () => undefined as never]) {
+      o.limit = limit
+      try {
+        expect(await reasonOf(cancel(token))).toBe('tooMany')
+      } finally {
+        o.limit = undefined
+      }
+    }
+    expect((await caseOf(u))!.status).toBe('open')
+    expect(await cancel(token)).toBe('canceled')
+  })
+
+  it('is recorded, and the approver who approved it is told', async () => {
+    const { u, admin } = await approved()
+    expect(await cancel(cancelTokenFor(u))).toBe('canceled')
+    const record = (await caseOf(u))!
+    expect(record).toMatchObject({ status: 'canceled', approvedBy: admin.id, cancelHash: null })
+    expect(record.canceledAt).toBeTruthy()
+    expect(mail.filter((m) => m.kind === 'canceled' && m.account === u.id)).toEqual([expect.objectContaining({ to: admin.email, approver: admin.id })])
+    expect(eventsFor(u, 'recovery-canceled')[0]!.detail).toEqual({ was: 'approved', by: admin.id, notified: true })
+    // Still waiting for an approver: recorded, and nobody to tell yet.
+    const v = await locked()
+    await ask(v)
+    expect(await cancel(cancelTokenFor(v))).toBe('canceled')
+    expect(eventsFor(v, 'recovery-canceled')[0]!.detail).toEqual({ was: 'open', by: null, notified: false })
+    expect(await listRecoveries(payload, { approver: admin.id })).not.toContainEqual(expect.objectContaining({ account: v.id }))
+    // The cancel stands when the approver can't be told or the log is down.
+    const w = await approved()
+    mailOff = true
+    logOff = 'recovery-canceled'
+    expect(await cancel(cancelTokenFor(w.u))).toBe('canceled')
+    expect((await caseOf(w.u))!.status).toBe('canceled')
+    expect(await useRecovery(payload, { token: w.token })).toBe('expired')
+  })
+
+  it('refuses any API query on the token’s hash', async () => {
+    const u = await locked()
+    await ask(u)
+    const { cancelHash } = (await caseOf(u))!
+    const admin = await locked('admin')
+    for (const user of [undefined, { ...admin, collection: 'users' }, { ...u, collection: 'users' }]) {
+      const as = { overrideAccess: false, ...(user ? { user: user as never } : {}) }
+      await expect(payload.find({ collection: 'mfa-recoveries' as never, where: { cancelHash: { equals: cancelHash } }, ...as })).rejects.toThrow()
+      await expect(payload.count({ collection: 'mfa-recoveries' as never, where: { cancelHash: { exists: true } }, ...as })).rejects.toThrow()
+    }
   })
 })
 
