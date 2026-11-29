@@ -133,6 +133,8 @@ function recoveryCollection(o: Resolved): CollectionConfig {
       { name: 'cancelHash', type: 'text', index: true },
       { name: 'cancelExpires', type: 'date' },
       { name: 'canceledAt', type: 'date' },
+      // When the holder pressed cancel after the reset link was used: the link is then never put back.
+      { name: 'cancelAskedAt', type: 'date' },
     ],
   }
 }
@@ -423,13 +425,23 @@ function passkeyEndpoints(o: Resolved): Endpoint[] {
 }
 
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/
-const PAGE_HEADERS = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" }
+const PAGE_HEADERS = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" }
 /** A small page in plain HTML. Every value put in it is fixed text or a token already checked to be URL-safe. */
 const page = (title: string, body: string, status = 200) =>
   new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font:1.0625rem/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1.25rem;color:#1a1a1a;background:#fff}h1{font-size:1.375rem}button{font:inherit;padding:.625rem 1.25rem;border-radius:.375rem;border:1px solid #8a1c1c;background:#8a1c1c;color:#fff;cursor:pointer}button:focus-visible{outline:3px solid #1a5fb4;outline-offset:2px}</style></head><body><main><h1>${title}</h1>${body}</main></body></html>`,
     { status, headers: PAGE_HEADERS },
   )
+
+/** The page's own path with no query, for the form to post to. Only plain path characters are kept, else `cancel`. */
+const barePath = (req: PayloadRequest) => {
+  try {
+    const path = new URL(req.url ?? '', 'http://localhost').pathname
+    return /^\/[A-Za-z0-9/_.-]*\/cancel$/.test(path) ? path : 'cancel'
+  } catch {
+    return 'cancel'
+  }
+}
 
 /**
  * The holder's cancel page, for sites that turn on `endpoint`. Opening it (GET) only shows a button and looks nothing
@@ -445,9 +457,11 @@ function cancelEndpoints(): Endpoint[] {
       handler: async (req) => {
         const token = req.searchParams?.get('token') ?? ''
         if (!TOKEN_SHAPE.test(token)) return unknown()
+        // The button posts to the bare path, with the token in the body only.
+        const bare = barePath(req)
         return page(
           'Cancel the two-step reset?',
-          `<p>Someone asked to reset two-step sign-in on your account. If it wasn’t you, cancel it. Canceling stops only this request and changes nothing else.</p><form method="post"><input type="hidden" name="token" value="${token}"><button type="submit">Cancel the reset</button></form>`,
+          `<p>Someone asked to reset two-step sign-in on your account. If it wasn’t you, cancel it. Canceling stops only this request and changes nothing else.</p><form method="post" action="${bare}"><input type="hidden" name="token" value="${token}"><button type="submit">Cancel the reset</button></form>`,
         )
       },
     },
@@ -466,7 +480,7 @@ function cancelEndpoints(): Endpoint[] {
         try {
           const result = await cancelRecovery(req.payload, { token, req })
           if (result === 'canceled') return page('Reset canceled', '<p>The request to reset two-step sign-in on your account is canceled, and its link no longer works. Nothing else on your account changed. If you didn’t ask for it, tell the site’s staff.</p>')
-          if (result === 'finished') return page('The reset already happened', '<p>The reset link was used before your cancel arrived, so two-step sign-in on your account has been reset. If that wasn’t you, tell the site’s staff now and change your password.</p>')
+          if (result === 'finished') return page('The reset link was already used', '<p>The reset link was used before your cancel arrived, so this reset can’t be canceled. If that wasn’t you, tell the site’s staff now and change your password.</p>')
           return unknown()
         } catch (error) {
           if (error instanceof MfaRefused && error.reason === 'tooMany') return page('Too many tries', '<p>Wait a few minutes, then open the link from your email again.</p>', 429)

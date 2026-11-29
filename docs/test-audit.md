@@ -2,7 +2,7 @@
 
 ## 2026-11-29: the holder's cancel link
 
-Promises from the README's Cancel lines, each mapped to `test/recovery.test.ts > the holder's cancel link` (9 tests, 48 for recovery, 146 in the suite), on real Payload 3.92 and in-memory MongoDB. The endpoint handlers are called directly with a local request. Nothing else is mocked.
+Promises from the README's Cancel lines, each mapped to `test/recovery.test.ts > the holder's cancel link` (14 tests, 53 for recovery, 151 in the suite), on real Payload 3.92 and in-memory MongoDB. The endpoint handlers are called directly with a local request. Nothing else is mocked.
 
 | Promise | Test |
 | --- | --- |
@@ -16,15 +16,27 @@ Promises from the README's Cancel lines, each mapped to `test/recovery.test.ts >
 | 10 tries per address, then `tooMany` (429 on the page); a site limiter that throws or answers loosely refuses | `… > is limited per address…` |
 | Record, approver's message and event; nothing to tell while open; the cancel stands when mail and log fail | `… > is recorded, and the approver…` |
 | No API query on the hash, signed in or not | `… > refuses any API query on the token's hash` |
+| A request with no known address is counted against the link it names only; a malformed token isn't counted | `… > counts a cancel with no known address…` |
+| No recovery is opened when `cancelLink` returns an empty or non-string value, or throws, by either route | `… > opens no recovery when the site's cancel link…` |
+| The page's button posts to the bare path; the page sends `nosniff` | `… > changes nothing when the page is opened…` |
+| The request passed to the log and the approver's message has no address or query, and the rest is intact | `… > passes the request on without its address or query` |
+| `was` is `link` for a link sent by the mailbox alone; an approval still sending its link when a cancel lands is refused and never logged | `… > records what it was, and an approval never lands after it` |
+| A `finished` answer stays true when the reset then fails: the link isn't put back | `… > keeps a finished answer true when the reset then fails…` |
 
 ### Mutation check
 
 Each guard was removed in turn by a script that restores the file, and the cancel tests run. 13 of 13 caught: hashing the token, GET calling the cancel, the cancel link in each of the two first notices, a cancel ending sessions, the status condition on the write, the expiry condition, clearing the hash once used, the limiter call, a limiter that fails open, the event, the approver's message, and the collection's read access.
 
+Added in review (2026-11-29), each removed in turn by a script that restores the file: 8 of 8 caught. Counting no-address cancels in one shared bucket, the `cancelLink` result check, the form's bare-path action, leaving the address and query out of the request passed on, the `was` value, the check before logging an approval, the guard that keeps a used link from being put back, and the `nosniff` header.
+
 ### Gaps skipped, and why
 
 - **The page in a real browser or behind a real mail scanner.** The handlers are tested directly; GET does no lookup at all.
 - **The default English `canceled` message through `payload.sendEmail`.** Same plumbing as the other messages; every test uses `send`.
+
+### For the lead
+
+- The older entry below lists, as of that day, that the holder had no way to cancel a recovery other than telling staff. The cancel link in this entry covers it.
 
 ## 2026-11-29: recovery
 
@@ -81,7 +93,7 @@ Added in review (2026-11-29), each removed in turn by a script that restores the
 ### For the lead
 
 - Recovery has been run only on MongoDB, and one recovery per account rests on the unique index on `liveKey`. The README says so.
-- The holder has no way to cancel a recovery they didn't ask for, other than telling staff. (Added since: the cancel link, above.)
+- The holder has no way to cancel a recovery they didn't ask for, other than telling staff.
 
 ## 2026-11-26: the built-in limiter's race, found by the 0.2.0 release run
 

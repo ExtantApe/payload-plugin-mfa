@@ -20,6 +20,10 @@ const events: MfaEvent[] = []
 const hookSaw: Record<string, unknown>[] = []
 let mailOff = false
 let logOff: MfaEvent['type'] | null = null
+/** Runs inside the site's `send`, before it returns, once. */
+let duringSend: ((m: RecoveryMessage) => Promise<void>) | null = null
+/** What the cancel passed on to the site's log and messages, from the request. */
+const cancelSaw: { url?: string; query?: unknown; search?: string; context?: unknown }[] = []
 let n = 0
 /** Work `requestRecovery` handed to `after`. Held, not run, while `hold` is set. */
 let pending: Promise<void>[] = []
@@ -90,6 +94,7 @@ beforeAll(async () => {
         clientAddress: (req) => ((req.context as { testAddress?: string } | undefined)?.testAddress ?? null),
         onEvent: (e) => {
           if (logOff === e.type) throw new Error('the log is down')
+          if (e.type === 'recovery-canceled' && e.req) cancelSaw.push({ url: e.req.url, query: e.req.query, search: e.req.searchParams?.toString(), context: e.req.context })
           events.push({ ...e, req: undefined })
         },
         recovery: {
@@ -117,6 +122,12 @@ beforeAll(async () => {
           },
           send: async (m) => {
             if (mailOff) throw new Error('email is off')
+            if (duringSend) {
+              const run = duringSend
+              duringSend = null
+              await run(m)
+            }
+            if (m.kind === 'canceled' && m.req) cancelSaw.push({ url: m.req.url, query: m.req.query, search: m.req.searchParams?.toString(), context: m.req.context })
             mail.push({ kind: m.kind, to: m.to, link: m.link, cancel: m.cancel, approver: m.approver, account: String(m.account.id) })
           },
         },
@@ -132,6 +143,7 @@ afterAll(async () => {
 })
 
 beforeEach(() => {
+  duringSend = null
   mailOff = false
   logOff = null
   hold = false
@@ -740,6 +752,7 @@ describe('the holder’s cancel link', () => {
   const open = async (token: string) => {
     const req = await reqFrom()
     ;(req as { searchParams: URLSearchParams }).searchParams = new URLSearchParams({ token })
+    ;(req as { url: string }).url = `http://localhost:3000/api/users/mfa/recovery/cancel?token=${encodeURIComponent(token)}`
     return endpoint('get').handler(req)
   }
   const press = async (token: string) => {
@@ -780,10 +793,13 @@ describe('the holder’s cancel link', () => {
     const shown = await open(token)
     expect(shown.status).toBe(200)
     const html = await shown.text()
-    expect(html).toContain('<form method="post">')
+    // The button posts to the bare path: the token goes in the body only.
+    expect(html).toContain('<form method="post" action="/api/users/mfa/recovery/cancel">')
     expect(html).toContain(`value="${token}"`)
+    expect(html.match(new RegExp(token, 'g'))).toHaveLength(1)
     expect(shown.headers.get('cache-control')).toBe('no-store')
     expect(shown.headers.get('referrer-policy')).toBe('no-referrer')
+    expect(shown.headers.get('x-content-type-options')).toBe('nosniff')
     // Opened again and again, as a mail scanner would: still open, still cancelable.
     await open(token)
     await open(token)
@@ -915,6 +931,127 @@ describe('the holder’s cancel link', () => {
     expect(await cancel(cancelTokenFor(w.u))).toBe('canceled')
     expect((await caseOf(w.u))!.status).toBe('canceled')
     expect(await useRecovery(payload, { token: w.token })).toBe('expired')
+  })
+
+  it('counts a cancel with no known address against its own link only, never another holder’s', async () => {
+    const u = await locked()
+    await ask(u)
+    const token = cancelTokenFor(u)
+    const unknown = async (t: unknown) => cancelRecovery(payload, { token: t, req: (await createLocalReq({}, payload)) as PayloadRequest })
+    // Many tries with no known address, each naming some other link: none of them touch this holder's tries.
+    for (let i = 0; i < 15; i++) expect(await unknown(`${'D'.repeat(40)}${String(i).padStart(3, '0')}`)).toBe('expired')
+    // One link tried again and again with no known address runs out on its own.
+    for (let i = 0; i < 10; i++) expect(await unknown('E'.repeat(43))).toBe('expired')
+    expect(await reasonOf(unknown('E'.repeat(43)))).toBe('tooMany')
+    // A malformed token names no link, so it's answered without counting anything.
+    expect(await unknown('short')).toBe('expired')
+    expect((await caseOf(u))!.status).toBe('open')
+    expect(await unknown(token)).toBe('canceled')
+    // With no address and no request at all, a site's own limiter still decides, by link.
+    const seen: string[] = []
+    const o = optionsOf(payload)
+    o.limit = ({ kind, key }) => {
+      seen.push(`${kind}:${key.split(':')[0]}`)
+      return false
+    }
+    try {
+      expect(await reasonOf(cancelRecovery(payload, { token: 'F'.repeat(43) }))).toBe('tooMany')
+    } finally {
+      o.limit = undefined
+    }
+    expect(seen).toEqual(['recoveryCancel-link:link'])
+  })
+
+  it('opens no recovery when the site’s cancel link comes back empty or isn’t text', async () => {
+    const r = optionsOf(payload).recovery!
+    const real = r.cancelLink
+    for (const bad of [() => '', () => '   ', () => undefined as never, () => 42 as never, () => { throw new Error('no page') }]) {
+      r.cancelLink = bad
+      try {
+        for (const role of ['staff', 'member']) {
+          const u = await locked(role)
+          await ask(u)
+          expect(await casesOf(u), `${role} ${String(bad)}`).toBe(0)
+          expect(mail.filter((m) => m.to === u.email)).toEqual([])
+          expect(events.filter((e) => e.user === u.id && e.type === 'recovery-requested')).toEqual([])
+        }
+      } finally {
+        r.cancelLink = real
+      }
+    }
+  })
+
+  it('passes the request on without its address or query', async () => {
+    const { u } = await approved()
+    const token = cancelTokenFor(u)
+    const req = await reqFrom('203.0.113.9')
+    Object.assign(req, {
+      url: `http://localhost:3000/api/users/mfa/recovery/cancel?token=${token}`,
+      query: { token },
+      searchParams: new URLSearchParams({ token }),
+      headers: new Headers({ 'content-type': 'application/x-www-form-urlencoded' }),
+      text: async () => new URLSearchParams({ token }).toString(),
+    })
+    cancelSaw.length = 0
+    expect(await (await endpoint('post').handler(req)).text()).toContain('Reset canceled')
+    // Both the log and the approver's message got the request, with the rest of it intact.
+    expect(cancelSaw).toHaveLength(2)
+    for (const saw of cancelSaw) expect(saw).toEqual({ url: '', query: {}, search: '', context: { testAddress: '203.0.113.9' } })
+    expect(JSON.stringify(cancelSaw)).not.toContain(token)
+    // The caller's own request is left as it was.
+    expect(req.url).toContain(token)
+  })
+
+  it('records what it was, and an approval never lands after it', async () => {
+    // A link sent by the mailbox alone is recorded as that.
+    const member = await locked('member')
+    await ask(member)
+    expect(await cancel(cancelTokenFor(member))).toBe('canceled')
+    expect(eventsFor(member, 'recovery-canceled')[0]!.detail).toEqual({ was: 'link', by: null, notified: false })
+    // The holder cancels while the approver's link is going out: the approval is refused and never logged.
+    const u = await locked()
+    const admin = await locked('admin')
+    await ask(u)
+    const token = cancelTokenFor(u)
+    duringSend = async (m) => {
+      expect(m.kind).toBe('link')
+      expect(await cancel(token)).toBe('canceled')
+    }
+    expect(await reasonOf(approveRecovery(payload, { id: (await caseOf(u))!.id, approver: admin.id }))).toBe('gone')
+    expect(eventsFor(u, 'recovery-approved')).toHaveLength(0)
+    expect((await caseOf(u))!).toMatchObject({ status: 'canceled', linkHash: null })
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
+  })
+
+  it('keeps a finished answer true when the reset then fails: the link isn’t put back', async () => {
+    const { u, token } = await approved()
+    const cancelToken = cancelTokenFor(u)
+    const r = optionsOf(payload).recovery!
+    const hours = r.enrollHours
+    r.enrollHours = 9999 // makes the reset itself refuse
+    const db = payload.db
+    const real = db.updateOne.bind(db)
+    let answer: string | null = null
+    // The holder presses cancel after the link was marked used and before the failed reset would put it back.
+    db.updateOne = (async (args: { collection: string; data: Record<string, unknown> }) => {
+      if (answer === null && args.collection === 'mfa-recoveries' && args.data.status === 'approved' && args.data.usedAt === null) answer = await cancel(cancelToken)
+      return real(args as never)
+    }) as typeof db.updateOne
+    try {
+      expect(await useRecovery(payload, { token })).toBe('failed')
+    } finally {
+      db.updateOne = real
+      r.enrollHours = hours
+    }
+    expect(answer).toBe('finished')
+    expect((await caseOf(u))!.status).toBe('used')
+    expect((await caseOf(u))!.cancelAskedAt).toBeTruthy()
+    expect(await useRecovery(payload, { token })).toBe('expired')
+    expect(await cancel(cancelToken)).toBe('finished')
+    expect(eventsFor(u, 'recovery-refused').at(-1)!.detail).toMatchObject({ step: 'use', linkRestored: false })
+    // The holder can ask again.
+    await ask(u)
+    expect((await caseOf(u))!.status).toBe('open')
   })
 
   it('refuses any API query on the token’s hash', async () => {

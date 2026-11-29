@@ -68,7 +68,7 @@ export type MfaEvent = {
 }
 
 /** What the limiter counts. Keys are built by the plugin, never by a caller. */
-export type LimitKind = 'code' | 'emailCode' | 'code-address' | 'emailCode-address' | 'passkey' | 'passkey-address' | 'passkeyOptions' | 'passkeyOptions-address' | 'recovery' | 'recovery-address' | 'recoveryCancel-address'
+export type LimitKind = 'code' | 'emailCode' | 'code-address' | 'emailCode-address' | 'passkey' | 'passkey-address' | 'passkeyOptions' | 'passkeyOptions-address' | 'recovery' | 'recovery-address' | 'recoveryCancel-address' | 'recoveryCancel-link'
 /** Resolve true to allow. Anything else, or throwing, refuses. */
 export type Limiter = (args: { kind: LimitKind; key: string; req?: PayloadRequest }) => boolean | Promise<boolean>
 

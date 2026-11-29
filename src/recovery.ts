@@ -46,6 +46,7 @@ type Case = {
   cancelHash?: string | null
   cancelExpires?: string | null
   usedAt?: string | null
+  cancelAskedAt?: string | null
 }
 type On = Resolved & { recovery: NonNullable<Resolved['recovery']> }
 
@@ -64,8 +65,32 @@ const cancelHashOf = (payload: Payload, token: string) => createHash('sha256').u
 /** A new cancel link: the token for the holder's mail, and what is stored (its hash and when it stops working). */
 const newCancel = (payload: Payload, o: On, now: number, hours: number) => {
   const token = randomBytes(32).toString('base64url')
-  return { token, link: o.recovery.cancelLink(token), stored: { cancelHash: cancelHashOf(payload, token), cancelExpires: new Date(now + hours * HOUR).toISOString() } }
+  // No recovery is opened without a cancel link to put in its first notice.
+  const link: unknown = o.recovery.cancelLink(token)
+  if (typeof link !== 'string' || !link.trim()) throw new Error('mfa: recovery `cancelLink` must return the address of the cancel page, so no recovery was opened.')
+  return { token, link, stored: { cancelHash: cancelHashOf(payload, token), cancelExpires: new Date(now + hours * HOUR).toISOString() } }
 }
+/**
+ * The request as the cancel passes it on to the limiter, the site's messages and its log: the same request, with its
+ * address and query left out, so a token that came in the address isn't passed along.
+ */
+const withoutAddress = (req?: PayloadRequest): PayloadRequest | undefined => {
+  if (!req) return undefined
+  const hidden: Record<string | symbol, unknown> = { url: '', query: {}, searchParams: new URLSearchParams() }
+  return new Proxy(req, {
+    get(target, prop) {
+      if (Object.prototype.hasOwnProperty.call(hidden, prop)) return prop === 'searchParams' ? new URLSearchParams() : prop === 'query' ? {} : hidden[prop]
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+    set(target, prop, value) {
+      if (Object.prototype.hasOwnProperty.call(hidden, prop)) return true
+      return Reflect.set(target, prop, value, target)
+    },
+  })
+}
+/** Thrown inside an approval when the recovery ended while its link went out. */
+class Gone extends Error {}
 const closed = () => `closed:${randomBytes(12).toString('hex')}`
 const iso = (v: unknown) => (v ? new Date(v as string).toISOString() : null)
 const time = (v: unknown) => (v ? new Date(v as string).getTime() : NaN)
@@ -336,8 +361,17 @@ export async function approveRecovery(payload: Payload, args: { id: unknown; app
   try {
     // Sent, then logged. If the log fails, the approval is undone and the link that went out no longer works.
     await deliver(payload, o, { kind: 'link', to: account.email ?? null, account: { id: account.id, email: account.email ?? null }, approver: String(approver.id), link: r.link(token), hours: r.linkHours, req: args.req })
+    // Logged only while it is still this approval: one conditional write, so an approval is never logged after the
+    // holder's cancel has landed.
+    const still = await cases.move(payload, o, [{ id: { equals: doc.id } }, { status: { equals: 'approved' } }, { linkHash: { equals: linkHash } }], { approvedAt: new Date(now).toISOString() })
+    if (!still) throw new Gone()
     await emit(payload, { type: 'recovery-approved', user: doc.user, req: args.req, detail: { by: String(approver.id) } })
   } catch (error) {
+    if (error instanceof Gone) {
+      // Ended while the link went out (canceled or declined). Its link no longer works; nothing more to undo.
+      const latest = await cases.byId(payload, o, doc.id)
+      if (latest?.status !== 'approved') throw new MfaRefused('gone', 'That recovery ended while it was being approved, so it wasn’t approved.')
+    }
     payload.logger.error({ err: error, msg: 'mfa: an approved recovery couldn’t be logged or sent, so it is open again' })
     // Back to open, only if it is still this approval.
     await cases.move(payload, o, [{ id: { equals: doc.id } }, { status: { equals: 'approved' } }, { linkHash: { equals: linkHash } }], { status: 'open', how: null, approvedBy: null, approvedAt: null, note: null, linkHash: null, linkExpires: null })
@@ -382,7 +416,8 @@ async function resetComplete(payload: Payload, o: On, userId: string, started: n
  * The emailed link's button. `expired` for anything that isn't a live link (unknown, used, declined, past its time, or
  * an approver who may no longer approve), without saying which. `done` once two-step is reset: the app, recovery codes
  * and passkeys are gone, every session is ended and the account has a window to set up again. `failed` when any part of
- * the reset wasn't written; the link then still works, and using it again finishes the reset. Marks the link used in
+ * the reset wasn't written; the link then still works, and using it again finishes the reset, unless the holder's
+ * cancel was answered `finished` in the meantime, in which case the recovery stays ended. Marks the link used in
  * one conditional write, so two presses can't both reset. After a recovery by link alone, password resets are refused
  * for `emailBlockHours`, or until the window to set up again closes if that is later.
  */
@@ -416,7 +451,10 @@ export async function useRecovery(payload: Payload, args: { token: unknown; req?
     // used. Anything less, and the link works again so the reset can be finished.
     if (!(await resetComplete(payload, o, claimed.user, started))) {
       payload.logger.error({ err: error, msg: 'mfa: a recovery link was used but the reset didn’t finish; the link works again' })
-      const back = await cases.move(payload, o, [{ id: { equals: claimed.id } }, { status: { equals: 'used' } }], { status: 'approved', usedAt: null, linkHash, liveKey: claimed.user })
+      // Only while no holder has been told it already happened: after a cancel answered `finished`, the link stays used
+      // and the recovery stays ended, so that answer stays true. The holder can ask again.
+      const notAsked = { or: [{ cancelAskedAt: { exists: false } }, { cancelAskedAt: { equals: null } }] }
+      const back = await cases.move(payload, o, [{ id: { equals: claimed.id } }, { status: { equals: 'used' } }, notAsked], { status: 'approved', usedAt: null, linkHash, liveKey: claimed.user })
       await note(payload, { type: 'recovery-refused', user: claimed.user, req: args.req, detail: { step: 'use', by, linkRestored: Boolean(back) } })
       return 'failed'
     }
@@ -436,37 +474,48 @@ export async function useRecovery(payload: Payload, args: { token: unknown; req?
 /**
  * The holder's cancel button. Stops the one recovery the token belongs to, while it is still open or approved, and
  * nothing else: no sign-in, no session, no change to the account. One conditional write settles a cancel racing the
- * reset link: `canceled` when the cancel landed, `finished` when the reset link had already been used, and `expired`
- * for anything else (unknown, already used, past its time, or a recovery that ended another way), without saying which.
- * Limited per client address; throws `MfaRefused` with `tooMany` when the limiter refuses or can't answer. Call it only
- * from the button, never when the page loads. Tells the approver who approved it, if any, and records it.
+ * reset link: `canceled` when the cancel landed, `finished` when the reset link had already been used (from then on that
+ * link is never put back, even if the reset fails), and `expired` for anything else (unknown, already used, past its
+ * time, or a recovery that ended another way), without saying which. Limited per client address, or per link when the
+ * request has no known address; throws `MfaRefused` with `tooMany` when the limiter refuses or can't answer. Call it
+ * only from the button, never when the page loads. Tells the approver who approved it, if any, and records it. The
+ * request's address and query are left out of what it passes to the site's limiter, messages and log.
  */
 export async function cancelRecovery(payload: Payload, args: { token: unknown; req?: PayloadRequest }): Promise<'canceled' | 'finished' | 'expired'> {
   const o = on(payload)
-  if (!(await allowed(payload, 'recoveryCancel', null, args.req))) throw new MfaRefused('tooMany', 'Too many tries. Wait a few minutes and try again.')
+  const req = withoutAddress(args.req)
+  // A token of the wrong shape names no link: nothing is looked up or counted.
   if (typeof args.token !== 'string' || !TOKEN.test(args.token)) return 'expired'
   const cancelHash = cancelHashOf(payload, args.token)
+  if (!(await allowed(payload, 'recoveryCancel', null, req, { link: cancelHash }))) throw new MfaRefused('tooMany', 'Too many tries. Wait a few minutes and try again.')
   const now = new Date().toISOString()
   const live = { cancelExpires: { greater_than: now } }
-  const claimed = await cases.move(payload, o, [{ cancelHash: { equals: cancelHash } }, live, { status: { in: ['open', 'approved'] } }], { status: 'canceled', canceledAt: now, linkHash: null, cancelHash: null, liveKey: closed() })
-  if (!claimed) {
-    // The write didn't land. Say `finished` only for a live link whose reset link was already used.
-    const found = (await payload.find({ collection: o.recoveries as never, where: { and: [{ cancelHash: { equals: cancelHash } }, live] } as never, limit: 1, depth: 0, pagination: false, overrideAccess: true })).docs[0] as unknown as Case | undefined
-    return found?.status === 'used' ? 'finished' : 'expired'
+  let claimed: Case | null = null
+  // Twice at most: a reset that failed can put the link back between the two writes below.
+  for (let round = 0; round < 2 && !claimed; round++) {
+    claimed = await cases.move(payload, o, [{ cancelHash: { equals: cancelHash } }, live, { status: { in: ['open', 'approved'] } }], { status: 'canceled', canceledAt: now, linkHash: null, cancelHash: null, liveKey: closed() })
+    if (claimed) break
+    // The reset link was already used. Say `finished` only once that is written down: a reset that then fails leaves
+    // the recovery ended (its link isn't put back), so the answer stays true.
+    const told = await cases.move(payload, o, [{ cancelHash: { equals: cancelHash } }, live, { status: { equals: 'used' } }], { cancelAskedAt: now })
+    if (told) return 'finished'
   }
+  if (!claimed) return 'expired'
   // The cancel has happened. Telling the approver and the log can't undo it, so failures there are logged.
   let notified = false
   const approverId = claimed.approvedBy ?? null
   if (approverId) {
-    const approver = await accountOf(payload, o, approverId, args.req)
+    const approver = await accountOf(payload, o, approverId, req)
     try {
-      await deliver(payload, o, { kind: 'canceled', to: approver?.email ?? null, account: { id: claimed.user }, approver: approverId, req: args.req })
+      await deliver(payload, o, { kind: 'canceled', to: approver?.email ?? null, account: { id: claimed.user }, approver: approverId, req })
       notified = true
     } catch (error) {
       payload.logger.error({ err: error, msg: 'mfa: a recovery was canceled, but the approver couldn’t be told' })
     }
   }
-  await note(payload, { type: 'recovery-canceled', user: claimed.user, req: args.req, detail: { was: claimed.how ? 'approved' : 'open', by: approverId, notified } })
+  // What it was when the cancel landed: waiting for an approver, approved by one, or a link sent by the mailbox alone.
+  const was = claimed.how === 'link' ? 'link' : claimed.how === 'approved' ? 'approved' : 'open'
+  await note(payload, { type: 'recovery-canceled', user: claimed.user, req, detail: { was, by: approverId, notified } })
   return 'canceled'
 }
 
