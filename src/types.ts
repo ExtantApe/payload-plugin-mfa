@@ -57,6 +57,7 @@ export type MfaEvent = {
     | 'recovery-declined'
     | 'recovery-refused'
     | 'recovery-completed'
+    | 'recovery-canceled'
     | 'password-reset'
     | 'password-reset-refused'
   /** The account's id, or an empty string when a refused passkey sign-in never named one. */
@@ -67,7 +68,7 @@ export type MfaEvent = {
 }
 
 /** What the limiter counts. Keys are built by the plugin, never by a caller. */
-export type LimitKind = 'code' | 'emailCode' | 'code-address' | 'emailCode-address' | 'passkey' | 'passkey-address' | 'passkeyOptions' | 'passkeyOptions-address' | 'recovery' | 'recovery-address'
+export type LimitKind = 'code' | 'emailCode' | 'code-address' | 'emailCode-address' | 'passkey' | 'passkey-address' | 'passkeyOptions' | 'passkeyOptions-address' | 'recovery' | 'recovery-address' | 'recoveryCancel-address' | 'recoveryCancel-link'
 /** Resolve true to allow. Anything else, or throwing, refuses. */
 export type Limiter = (args: { kind: LimitKind; key: string; req?: PayloadRequest }) => boolean | Promise<boolean>
 
@@ -87,9 +88,13 @@ export type PasskeyOptions = {
 /** A message the plugin sends about a recovery. `link` is set for the `link` kind only. Never a code or a secret. */
 export type RecoveryMessage = {
   payload: Payload
-  /** `link`: the single-use link. `requested`: someone asked, and an approver has to agree. `declined`: an approver turned the request down. `completed`: two-step was reset. `password-reset`: the password changed. */
-  kind: 'link' | 'requested' | 'declined' | 'completed' | 'password-reset'
-  /** The account's own address, or null when it has none. */
+  /**
+   * `link`: the single-use link. `requested`: someone asked, and an approver has to agree. `declined`: an approver
+   * turned the request down. `completed`: two-step was reset. `password-reset`: the password changed. `canceled`: the
+   * holder canceled a recovery this approver had approved (sent to that approver).
+   */
+  kind: 'link' | 'requested' | 'declined' | 'completed' | 'password-reset' | 'canceled'
+  /** The account's own address, or null when it has none. For `canceled`, the approver's address. */
   to: string | null
   account: { id: string | number; email?: string | null }
   /** The approver's id, once there is one. */
@@ -97,6 +102,8 @@ export type RecoveryMessage = {
   /** For `completed` after a recovery by emailed link alone: password resets are refused until then. */
   resetsBlockedUntil?: string | null
   link?: string
+  /** For the first notice of a recovery (`requested`, or `link` when no approver is needed): the holder's link to cancel it. */
+  cancel?: string
   /** How long the link works, or how long an approver has, in hours. */
   hours?: number
   req?: PayloadRequest
@@ -105,6 +112,13 @@ export type RecoveryMessage = {
 export type RecoveryOptions = {
   /** The address of the page on your site that takes the emailed token, such as `https://example.com/recover/<token>`. */
   link: (token: string) => string
+  /**
+   * The address of the page on your site where the holder cancels a recovery they didn't ask for, such as
+   * `https://example.com/recover/cancel/<token>`. It goes in the first notice of every recovery. The page shows a
+   * button that calls `cancelRecovery`; opening the page must change nothing. With `endpoint: true` the plugin serves
+   * that page itself at `/api/<users>/mfa/recovery/cancel?token=<token>`.
+   */
+  cancelLink: (token: string) => string
   /**
    * Whether a second person has to approve this account's recovery. Only exactly `false` skips approval, and the link
    * then goes straight to the account's own address. Anything else, or throwing, means approval is needed. Default:
@@ -158,7 +172,7 @@ export type MfaOptions = {
   /** The site's limiter. Default: a built-in one with hashed keys. */
   limit?: Limiter
   /** Built-in limiter: tries per window, per account. Defaults: 5 codes and 3 email codes per 15 minutes. */
-  limits?: { code?: number; emailCode?: number; passkey?: number; recovery?: number; windowMinutes?: number }
+  limits?: { code?: number; emailCode?: number; passkey?: number; recovery?: number; cancel?: number; windowMinutes?: number }
   /** The client's address, for an extra per-address limit on top of the per-account one. Optional. */
   clientAddress?: (req: PayloadRequest) => string | null
   /** Sends an emailed code. Default: `payload.sendEmail` with plain text. */
@@ -183,7 +197,7 @@ export type Resolved = Required<Pick<MfaOptions, 'users' | 'issuer' | 'rememberH
   Pick<MfaOptions, 'requiredFor' | 'limit' | 'clientAddress' | 'sendEmailCode' | 'onEvent' | 'legacyUserField'> & {
     stateSlug: string
     keyDerivation: { salt: string; info: string }
-    limits: { code: number; emailCode: number; passkey: number; recovery: number; windowMinutes: number }
+    limits: { code: number; emailCode: number; passkey: number; recovery: number; cancel: number; windowMinutes: number }
     attempts: string
     passkeyStore: string
     challenges: string

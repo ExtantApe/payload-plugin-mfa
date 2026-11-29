@@ -121,7 +121,7 @@ export async function saveIfUnchanged(payload: Payload, userId: string | number,
  */
 async function builtIn(payload: Payload, kind: LimitKind, key: string): Promise<boolean> {
   const o = optionsOf(payload)
-  const max = kind.startsWith('emailCode') ? o.limits.emailCode : kind.startsWith('passkey') ? o.limits.passkey : kind.startsWith('recovery') ? o.limits.recovery : o.limits.code
+  const max = kind.startsWith('emailCode') ? o.limits.emailCode : kind.startsWith('passkey') ? o.limits.passkey : kind.startsWith('recoveryCancel') ? o.limits.cancel : kind.startsWith('recovery') ? o.limits.recovery : o.limits.code
   const keyHash = createHash('sha256').update(`${payload.secret}|mfa|${kind}|${key}`).digest('hex')
   const now = Date.now()
   const at = new Date(now).toISOString()
@@ -145,10 +145,19 @@ export async function clearAccountTries(payload: Payload, userId: string | numbe
 }
 
 /** True to allow. Refuses on any error (fails closed). */
-export async function allowed(payload: Payload, kind: 'code' | 'emailCode' | 'passkey' | 'passkeyOptions' | 'recovery', userId: string | number | null, req?: PayloadRequest, opts: { addressAlreadyCounted?: boolean } = {}): Promise<boolean> {
+export async function allowed(payload: Payload, kind: 'code' | 'emailCode' | 'passkey' | 'passkeyOptions' | 'recovery' | 'recoveryCancel', userId: string | number | null, req?: PayloadRequest, opts: { addressAlreadyCounted?: boolean; link?: string } = {}): Promise<boolean> {
   const o = optionsOf(payload)
   const check = async (k: LimitKind, key: string) => (o.limit ? (await o.limit({ kind: k, key, req })) === true : builtIn(payload, k, key))
   try {
+    if (kind === 'recoveryCancel') {
+      // A cancel names no account until its token is looked up, so it's counted per address. With no known address
+      // it's counted per link instead (`link` is the hash of the token it carries), so it can only use up the tries of
+      // the link it names, never another holder's. With neither, it's refused.
+      const address = req && o.clientAddress ? o.clientAddress(req) : null
+      if (address) return await check('recoveryCancel-address', `address:${address}`)
+      if (typeof opts.link !== 'string' || !opts.link) return false
+      return await check('recoveryCancel-link', `link:${opts.link}`)
+    }
     if (kind === 'recovery') {
       // Counted per account and address together, so asking from one address can't use up the holder's own tries
       // from another. Callers with no known address share the account's one bucket.
@@ -315,7 +324,7 @@ export async function hasUnmovedState(payload: Payload, o: Resolved, userId: str
 /** A refusal a site can show, with a stable reason. */
 export class MfaRefused extends Error {
   constructor(
-    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys' | 'recoveryOff' | 'notAllowed' | 'gone' | 'notSent',
+    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys' | 'recoveryOff' | 'notAllowed' | 'gone' | 'notSent' | 'unsure',
     message: string,
   ) {
     super(message)

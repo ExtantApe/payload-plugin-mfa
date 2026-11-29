@@ -1,7 +1,7 @@
 import { APIError, AuthenticationError, Forbidden, generatePayloadCookie, type AuthStrategy, type CollectionAfterOperationHook, type CollectionBeforeLoginHook, type CollectionBeforeOperationHook, type CollectionConfig, type Config, type Endpoint, type Payload, type PayloadRequest, type Plugin } from 'payload'
 
 import { afterPasswordSet, rememberValue } from './api.js'
-import { afterPasswordReset } from './recovery.js'
+import { afterPasswordReset, cancelRecovery } from './recovery.js'
 import { hasPasskeys, passkeySignIn, passkeySignInOptions } from './passkeys.js'
 import {
   acceptCode,
@@ -115,7 +115,7 @@ function recoveryCollection(o: Resolved): CollectionConfig {
     access: { read: never, create: never, update: never, delete: never },
     fields: [
       { name: 'user', type: 'text', required: true, index: true },
-      // The account's id while the recovery is open or approved, and a random value afterwards: one live recovery per account.
+      // The account's id while the recovery is open, being approved or approved, and a random value afterwards: one live recovery per account.
       { name: 'liveKey', type: 'text', required: true, unique: true, index: true },
       { name: 'status', type: 'text', required: true, index: true },
       { name: 'how', type: 'text' },
@@ -129,6 +129,12 @@ function recoveryCollection(o: Resolved): CollectionConfig {
       { name: 'usedAt', type: 'date' },
       { name: 'declinedBy', type: 'text' },
       { name: 'declinedAt', type: 'date' },
+      // The holder's cancel link: only its hash, and when it stops working.
+      { name: 'cancelHash', type: 'text', index: true },
+      { name: 'cancelExpires', type: 'date' },
+      { name: 'canceledAt', type: 'date' },
+      // When the holder pressed cancel after the reset link was used: the link is then never put back.
+      { name: 'cancelAskedAt', type: 'date' },
     ],
   }
 }
@@ -418,6 +424,75 @@ function passkeyEndpoints(o: Resolved): Endpoint[] {
   ]
 }
 
+const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/
+const PAGE_HEADERS = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" }
+/** A small page in plain HTML. Every value put in it is fixed text or a token already checked to be URL-safe. */
+const page = (title: string, body: string, status = 200) =>
+  new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font:1.0625rem/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1.25rem;color:#1a1a1a;background:#fff}h1{font-size:1.375rem}button{font:inherit;padding:.625rem 1.25rem;border-radius:.375rem;border:1px solid #8a1c1c;background:#8a1c1c;color:#fff;cursor:pointer}button:focus-visible{outline:3px solid #1a5fb4;outline-offset:2px}</style></head><body><main><h1>${title}</h1>${body}</main></body></html>`,
+    { status, headers: PAGE_HEADERS },
+  )
+
+/** The page's own path with no query, for the form to post to. Only plain path characters are kept, else `cancel`. */
+const barePath = (req: PayloadRequest) => {
+  try {
+    const path = new URL(req.url ?? '', 'http://localhost').pathname
+    return /^\/[A-Za-z0-9/_.-]*\/cancel$/.test(path) ? path : 'cancel'
+  } catch {
+    return 'cancel'
+  }
+}
+
+/**
+ * The holder's cancel page, for sites that turn on `endpoint`. Opening it (GET) only shows a button and looks nothing
+ * up, so a mail scanner that opens the link changes nothing. The button posts the token, and only that cancels.
+ */
+function cancelEndpoints(): Endpoint[] {
+  const path = '/mfa/recovery/cancel'
+  const unknown = () => page('This link doesn’t work', '<p>It may have been used already, or its time has passed. If someone is trying to reset two-step sign-in on your account and you didn’t ask, tell the site’s staff.</p>')
+  return [
+    {
+      path,
+      method: 'get',
+      handler: async (req) => {
+        const token = req.searchParams?.get('token') ?? ''
+        if (!TOKEN_SHAPE.test(token)) return unknown()
+        // The button posts to the bare path, with the token in the body only.
+        const bare = barePath(req)
+        return page(
+          'Cancel the two-step reset?',
+          `<p>Someone asked to reset two-step sign-in on your account. If it wasn’t you, cancel it. Canceling stops only this request and changes nothing else.</p><form method="post" action="${bare}"><input type="hidden" name="token" value="${token}"><button type="submit">Cancel the reset</button></form>`,
+        )
+      },
+    },
+    {
+      path,
+      method: 'post',
+      handler: async (req) => {
+        let token: unknown = null
+        try {
+          const type = req.headers.get('content-type') ?? ''
+          if (type.includes('application/json')) token = ((await req.json?.()) as { token?: unknown } | null)?.token
+          else token = new URLSearchParams((await req.text?.()) ?? '').get('token')
+        } catch {
+          token = null
+        }
+        try {
+          const result = await cancelRecovery(req.payload, { token, req })
+          if (result === 'canceled') return page('Reset canceled', '<p>The request to reset two-step sign-in on your account is canceled, and its link no longer works. Nothing else on your account changed. If you didn’t ask for it, tell the site’s staff.</p>')
+          if (result === 'finished') return page('The reset link was already used', '<p>The reset link was used before your cancel arrived, so this reset can’t be canceled. If that wasn’t you, tell the site’s staff now and change your password.</p>')
+          return unknown()
+        } catch (error) {
+          if (error instanceof MfaRefused && error.reason === 'tooMany') return page('Too many tries', '<p>Wait a few minutes, then open the link from your email again.</p>', 429)
+          if (error instanceof MfaRefused && error.reason === 'unsure')
+            return page('We couldn’t tell whether it was canceled', '<p>Something went wrong, and it isn’t known whether the reset was canceled. Open the link from your email again and press the button once more. If the page then says the link doesn’t work, the reset can’t be used. If this keeps happening, tell the site’s staff.</p>', 500)
+          return page('Something went wrong', '<p>Nothing was canceled. Try again in a minute, or tell the site’s staff.</p>', 500)
+        }
+      },
+    },
+  ]
+}
+
 /**
  * Two-step sign-in for Payload: an authenticator code after the password, with emailed and recovery codes as
  * backups, each used once, limited per account, and required by the site's own rule.
@@ -439,7 +514,7 @@ export const mfa =
       onEvent: options.onEvent,
       legacyUserField: options.legacyUserField,
       keyDerivation: { salt: options.keyDerivation?.salt ?? 'payload-plugin-mfa', info: options.keyDerivation?.info ?? 'two-step-secret' },
-      limits: { code: options.limits?.code ?? 5, emailCode: options.limits?.emailCode ?? 3, passkey: options.limits?.passkey ?? 10, recovery: options.limits?.recovery ?? 3, windowMinutes: options.limits?.windowMinutes ?? 15 },
+      limits: { code: options.limits?.code ?? 5, emailCode: options.limits?.emailCode ?? 3, passkey: options.limits?.passkey ?? 10, recovery: options.limits?.recovery ?? 3, cancel: options.limits?.cancel ?? 10, windowMinutes: options.limits?.windowMinutes ?? 15 },
       recoveries: 'mfa-recoveries',
       recovery: options.recovery ? { ...options.recovery, approveWithinHours: options.recovery.approveWithinHours ?? 72, linkHours: options.recovery.linkHours ?? 24, enrollHours: options.recovery.enrollHours ?? 24, approverNeedsTwoStep: options.recovery.approverNeedsTwoStep ?? true } : null,
       passkeyStore: 'mfa-passkeys',
@@ -478,6 +553,7 @@ export const mfa =
     if (o.recovery) {
       const r = o.recovery
       if (typeof r.link !== 'function') throw new Error('mfa: recovery needs `link`, a function that turns a token into the address of your recovery page.')
+      if (typeof r.cancelLink !== 'function') throw new Error('mfa: recovery needs `cancelLink`, a function that turns a token into the address of the page where the holder cancels a recovery.')
       if (typeof r.approverNeedsTwoStep !== 'boolean') throw new Error('mfa: recovery `approverNeedsTwoStep` must be true or false.')
       for (const name of ['needsApproval', 'canApprove', 'send', 'after'] as const) if (r[name] !== undefined && typeof r[name] !== 'function') throw new Error(`mfa: recovery \`${name}\` must be a function.`)
       for (const name of ['approveWithinHours', 'linkHours', 'enrollHours'] as const) if (!(typeof r[name] === 'number' && r[name] > 0 && r[name] <= 24 * 14)) throw new Error(`mfa: recovery \`${name}\` must be more than 0 and at most 336 (14 days).`)
@@ -504,7 +580,7 @@ export const mfa =
                   beforeOperation: [...(c.hooks?.beforeOperation ?? []), beforeOperation],
                   afterOperation: [...(c.hooks?.afterOperation ?? []), afterOperation],
                 },
-                endpoints: [...(c.endpoints || []), ...(o.endpoint ? [loginEndpoint(o), ...(o.passkeyConfig ? passkeyEndpoints(o) : [])] : [])],
+                endpoints: [...(c.endpoints || []), ...(o.endpoint ? [loginEndpoint(o), ...(o.passkeyConfig ? passkeyEndpoints(o) : []), ...(o.recovery ? cancelEndpoints() : [])] : [])],
               },
         ),
         stateCollection(o),
