@@ -1,5 +1,49 @@
 # Test audit
 
+## 2026-11-29: decline, cancel, approve and use when a write fails
+
+Promises from the README's Approve or decline, Use, Cancel and fails-closed lines: no answer says a recovery is stopped, finished or canceled unless its link no longer works, and an unclear database answer is reported as unclear, with a step the person can take. Each is mapped to `test/recovery.test.ts > a stopped, finished or canceled answer only when the link is dead` (8 tests, 68 for recovery, 166 in the suite), on real Payload 3.92 and in-memory MongoDB, with the same made-up failures as the entry below. All 8 fail on the commit before this change; the other 60 recovery tests pass on both.
+
+| Promise | Test |
+| --- | --- |
+| A decline that lands with an error is a decline: holder told, link dead. One that fails, with the read after it working or not, is `unsure`, and declining again leaves the link dead | `… > declines when its write lands with an error…` |
+| A cancel that lands with an error answers `canceled`, with the event and the approver told. One known not to have landed is an error, and pressing again cancels. One that can't be told is `unsure`, the page says so, and pressing again settles it | `… > cancels when the cancel lands with an error…` |
+| A cancel during sending whose note lands with an error stops the approval (`gone`, link dead). One whose note fails is an error, and the approval goes ahead | `… > stops a link being sent when the cancel's note lands…` |
+| A cancel after the link was used answers `finished` when its note lands with an error | `… > says finished when the note after a used link lands…` |
+| The sender ending a canceled recovery with a write that lands with an error still records the cancel, `was: open` | `… > records the holder's cancel when the sender's write ending it lands…` |
+| An approval's first write landing with an error approves. Failing, or landing and put back, answers `notSent` with the recovery open and approvable. Landing with no undo possible answers `notSent` saying to ask again after 15 minutes, and no link works | `… > approves when its first write lands with an error…`, `… > tells the approver to ask again after it settles…` |
+| A use that lands with an error resets. In the tested failures of that one write, with the read after it working or not, the answer is `failed`, the link still works, and pressing again resets. Longer runs of database failures aren't covered by this row (see the README) | `… > resets when the link's use lands with an error…` |
+
+### Gaps skipped, and why
+
+- **Cancel during an approval that never finishes.** It ends as expired with no `recovery-canceled` event. The cancel was answered `canceled` and the link never works, so no answer is wrong; recording it would need to know whether the approval was recorded.
+- **A cancel that landed with an error while nothing can be read.** It answers `unsure`; pressing again answers `expired`, which the page explains. The `recovery-canceled` event isn't sent for it.
+- **A real database failing, or a process stopping part way.** As in the entry below.
+
+## 2026-11-29: a reset link works only once it was sent, recorded and stored
+
+Promises from the README's fails-closed and Cancel lines, each mapped to `test/recovery.test.ts > a link works only once it was sent, recorded and stored` (7 tests, 60 for recovery, 158 in the suite), on real Payload 3.92 and in-memory MongoDB. Database failures are made up: the test wraps the adapter's `updateOne` and the Local API `find` for the recovery collection, failing a named write before it is made, or after it lands, and reads by id from a chosen point on. Nothing else is mocked.
+
+| Promise | Test |
+| --- | --- |
+| An approval's link doesn't work while it is sent or while its approval is recorded, and works after | `… > doesn't work while the approval's link is being sent or recorded…` |
+| `notSent` only when the link doesn't work: each single and double failure of the check before recording, the last write (before or after landing), its undo and the read after it; a link that can't be sent with a failing undo; an approval put back can be approved again, and only the new link works | `… > leaves no working link whenever the approver is told it wasn't approved…` |
+| The last write landing with an error still approves, and its link works | `… > approves when the last write lands but answers with an error` |
+| `unsure` only when nothing can tell; a decline then stops the link whether it was approved or still being approved | `… > says unsure only when nothing can tell…` |
+| A recovery left part way stops new requests for 15 minutes, then the account can ask again | `… > lets the account ask again once a recovery left being approved has settled` |
+| A cancel before the approval is recorded: refused, never recorded, `was: open`. After: refused, link never works, `recovery-canceled` after `recovery-approved` with `was: approved`, approver told, cancel link then spent | `… > records a holder's cancel after the approval it stopped…` |
+| The mailbox-only link works only once sent and recorded; its last write failing leaves no working link and lets the account ask again; a cancel while it is sent stops it, `was: link` | `… > makes a link sent by the mailbox alone work only once it was sent and recorded` |
+
+### Mutation check
+
+Each guard was changed in turn by a script that restores the file, and the recovery tests run. 7 of 7 caught: an approval's link working from the first write, the mailbox-only link working from the first write, reading the recovery back after a last write that failed, the last write ignoring a cancel, undoing a last write that may have landed when nothing can be read, a cancel ignoring a recovery being approved, and the 15-minute settling time.
+
+### Gaps skipped, and why
+
+- **A real database failing.** The failures are injected at the adapter and Local API; a real outage could fail in other places, but every recovery write and read in these steps goes through the two wrapped calls.
+- **A process that stops part way.** Not simulated. A recovery left being approved has a link that doesn't work, and it stops blocking new requests after 15 minutes, which the settling test covers.
+- **A decline arriving while an approval is recorded.** Its link never works either way, and the order of the two events isn't promised, so there is nothing more to hold.
+
 ## 2026-11-29: the holder's cancel link
 
 Promises from the README's Cancel lines, each mapped to `test/recovery.test.ts > the holder's cancel link` (14 tests, 53 for recovery, 151 in the suite), on real Payload 3.92 and in-memory MongoDB. The endpoint handlers are called directly with a local request. Nothing else is mocked.

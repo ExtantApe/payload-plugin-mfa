@@ -115,7 +115,7 @@ function recoveryCollection(o: Resolved): CollectionConfig {
     access: { read: never, create: never, update: never, delete: never },
     fields: [
       { name: 'user', type: 'text', required: true, index: true },
-      // The account's id while the recovery is open or approved, and a random value afterwards: one live recovery per account.
+      // The account's id while the recovery is open, being approved or approved, and a random value afterwards: one live recovery per account.
       { name: 'liveKey', type: 'text', required: true, unique: true, index: true },
       { name: 'status', type: 'text', required: true, index: true },
       { name: 'how', type: 'text' },
@@ -484,6 +484,8 @@ function cancelEndpoints(): Endpoint[] {
           return unknown()
         } catch (error) {
           if (error instanceof MfaRefused && error.reason === 'tooMany') return page('Too many tries', '<p>Wait a few minutes, then open the link from your email again.</p>', 429)
+          if (error instanceof MfaRefused && error.reason === 'unsure')
+            return page('We couldn’t tell whether it was canceled', '<p>Something went wrong, and it isn’t known whether the reset was canceled. Open the link from your email again and press the button once more. If the page then says the link doesn’t work, the reset can’t be used. If this keeps happening, tell the site’s staff.</p>', 500)
           return page('Something went wrong', '<p>Nothing was canceled. Try again in a minute, or tell the site’s staff.</p>', 500)
         }
       },

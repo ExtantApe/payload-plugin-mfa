@@ -324,7 +324,7 @@ export async function hasUnmovedState(payload: Payload, o: Resolved, userId: str
 /** A refusal a site can show, with a stable reason. */
 export class MfaRefused extends Error {
   constructor(
-    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys' | 'recoveryOff' | 'notAllowed' | 'gone' | 'notSent',
+    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys' | 'recoveryOff' | 'notAllowed' | 'gone' | 'notSent' | 'unsure',
     message: string,
   ) {
     super(message)

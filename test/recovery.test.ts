@@ -22,6 +22,15 @@ let mailOff = false
 let logOff: MfaEvent['type'] | null = null
 /** Runs inside the site's `send`, before it returns, once. */
 let duringSend: ((m: RecoveryMessage) => Promise<void>) | null = null
+/** Runs inside the site's log, before it returns, once, for an event of the type named. */
+let duringEvent: { type: MfaEvent['type']; run: () => Promise<void> } | null = null
+/**
+ * Made-up database failures on the recovery collection. `update` names a write to fail: `throw` fails it before it is
+ * made, `land` makes it and then answers with an error. While `find` is true, reads by id, or by either of two
+ * conditions, fail.
+ */
+type Fault = { update?: (a: { data: Record<string, unknown> }) => 'throw' | 'land' | undefined; find?: boolean }
+let fault: Fault | null = null
 /** What the cancel passed on to the site's log and messages, from the request. */
 const cancelSaw: { url?: string; query?: unknown; search?: string; context?: unknown }[] = []
 let n = 0
@@ -92,8 +101,13 @@ beforeAll(async () => {
         issuer: 'Test site',
         endpoint: true,
         clientAddress: (req) => ((req.context as { testAddress?: string } | undefined)?.testAddress ?? null),
-        onEvent: (e) => {
+        onEvent: async (e) => {
           if (logOff === e.type) throw new Error('the log is down')
+          if (duringEvent?.type === e.type) {
+            const run = duringEvent.run
+            duringEvent = null
+            await run()
+          }
           if (e.type === 'recovery-canceled' && e.req) cancelSaw.push({ url: e.req.url, query: e.req.query, search: e.req.searchParams?.toString(), context: e.req.context })
           events.push({ ...e, req: undefined })
         },
@@ -135,6 +149,20 @@ beforeAll(async () => {
     ],
   })
   payload = await getPayload({ config })
+  const db = payload.db as unknown as { updateOne: (a: any) => Promise<unknown> }
+  const realUpdate = db.updateOne.bind(db)
+  db.updateOne = async (a: any) => {
+    const f = a.collection === 'mfa-recoveries' ? fault?.update?.(a) : undefined
+    if (f === 'throw') throw new Error('the database is down')
+    const out = await realUpdate(a)
+    if (f === 'land') throw new Error('the database answered with an error')
+    return out
+  }
+  const realFind = payload.find.bind(payload)
+  ;(payload as unknown as { find: (a: any) => Promise<unknown> }).find = async (a: any) => {
+    if (fault?.find && a.collection === 'mfa-recoveries' && (a.where?.id || a.where?.or)) throw new Error('the database is down')
+    return realFind(a)
+  }
 }, 120_000)
 
 afterAll(async () => {
@@ -144,6 +172,8 @@ afterAll(async () => {
 
 beforeEach(() => {
   duringSend = null
+  duringEvent = null
+  fault = null
   mailOff = false
   logOff = null
   hold = false
@@ -490,6 +520,200 @@ describe('approval by a second person', () => {
     await resetFor(payload, next.admin.id)
     expect(await useRecovery(payload, { token: next.token })).toBe('expired')
     expect(await isOnFor(payload, next.u.id)).toBe(true)
+  })
+})
+
+describe('a link works only once it was sent, recorded and stored', () => {
+  const tokenOf = (m: { link?: string }) => m.link!.split('/').pop()!
+  const cancelTokenFor = (u: U) => mail.filter((m) => m.to === u.email && m.cancel).at(-1)!.cancel!.split('/').pop()!
+  const cancelAs = async (token: string) => {
+    const req = (await createLocalReq({}, payload)) as PayloadRequest
+    ;(req as { context: Record<string, unknown> }).context = { testAddress: `198.51.100.${++n % 250}-${n}` }
+    return cancelRecovery(payload, { token, req })
+  }
+  /** The status a recovery write expects, from its conditions. */
+  const expects = (a: any): string | undefined => (a.where?.and as any[] | undefined)?.find((c) => c?.status?.equals)?.status.equals
+  const isGoLive = (a: { data: Record<string, unknown> }) => a.data.status === 'approved'
+  const isCheck = (a: { data: Record<string, unknown> }) => 'cancelAskedAt' in a.data && a.data.cancelAskedAt === null
+  const isUndo = (a: { data: Record<string, unknown> }) => a.data.status === 'open' || a.data.status === 'expired'
+  /** Fails the last write as `how`, and every read by id from then on, along with any other write `also` names. */
+  const lastWriteThenReads = (how: 'throw' | 'land', also: (a: any) => boolean = () => false): Fault => {
+    const f: Fault = {
+      update: (a) => {
+        if (isGoLive(a)) {
+          f.find = true
+          return how
+        }
+        return f.find && also(a) ? 'throw' : undefined
+      },
+    }
+    return f
+  }
+  const asked = async () => {
+    const u = await locked()
+    const admin = await locked('admin')
+    await ask(u)
+    return { u, admin, id: (await caseOf(u))!.id }
+  }
+
+  it('doesn’t work while the approval’s link is being sent or recorded, and works once it is', async () => {
+    const { u, admin, id } = await asked()
+    duringSend = async (m) => {
+      expect(await useRecovery(payload, { token: tokenOf(m) })).toBe('expired')
+    }
+    duringEvent = {
+      type: 'recovery-approved',
+      run: async () => {
+        expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
+      },
+    }
+    expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('ok')
+    expect(duringSend).toBeNull()
+    expect(duringEvent).toBeNull()
+    expect(await isOnFor(payload, u.id)).toBe(true)
+    expect((await caseOf(u))!.status).toBe('approved')
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('done')
+    expect(eventsFor(u, 'recovery-approved')).toHaveLength(1)
+    expect(eventsFor(u, 'recovery-completed')[0]!.detail).toMatchObject({ by: admin.id })
+  })
+
+  it('leaves no working link whenever the approver is told it wasn’t approved, whichever write or read fails', async () => {
+    const failures: { fails: string; fault: Fault; status: string }[] = [
+      { fails: 'the check before recording', fault: { update: (a) => (isCheck(a) ? 'throw' : undefined) }, status: 'open' },
+      { fails: 'the check before recording, after landing', fault: { update: (a) => (isCheck(a) ? 'land' : undefined) }, status: 'open' },
+      { fails: 'the check and its undo', fault: { update: (a) => (isCheck(a) || isUndo(a) ? 'throw' : undefined) }, status: 'approving' },
+      { fails: 'the last write', fault: { update: (a) => (isGoLive(a) ? 'throw' : undefined) }, status: 'open' },
+      { fails: 'the last write and its undo', fault: { update: (a) => (isGoLive(a) || isUndo(a) ? 'throw' : undefined) }, status: 'approving' },
+      { fails: 'the last write and the read after it', fault: lastWriteThenReads('throw'), status: 'open' },
+      { fails: 'the last write after landing, and the read after it', fault: lastWriteThenReads('land'), status: 'open' },
+    ]
+    for (const f of failures) {
+      const { u, admin, id } = await asked()
+      fault = f.fault
+      const reason = await reasonOf(approveRecovery(payload, { id, approver: admin.id }))
+      fault = null
+      expect({ fails: f.fails, reason }).toEqual({ fails: f.fails, reason: 'notSent' })
+      expect({ fails: f.fails, status: (await caseOf(u))!.status }).toEqual({ fails: f.fails, status: f.status })
+      expect(mailFor(u, 'link')).toHaveLength(1)
+      expect({ fails: f.fails, used: await useRecovery(payload, { token: tokenFor(u) }) }).toEqual({ fails: f.fails, used: 'expired' })
+      expect(await isOnFor(payload, u.id)).toBe(true)
+      // Put back as it was, it can be approved again, and only the new link works.
+      if (f.status === 'open') {
+        const old = tokenFor(u)
+        expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('ok')
+        expect(await useRecovery(payload, { token: old })).toBe('expired')
+        expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('done')
+      }
+    }
+    // The link can't be sent and nothing can be undone: no link went out, and nothing works.
+    const { u, admin, id } = await asked()
+    mailOff = true
+    fault = { update: (a) => (isUndo(a) ? 'throw' : undefined) }
+    expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('notSent')
+    expect(mailFor(u, 'link')).toHaveLength(0)
+    expect((await caseOf(u))!.status).toBe('approving')
+  })
+
+  it('approves when the last write lands but answers with an error', async () => {
+    const { u, admin, id } = await asked()
+    fault = { update: (a) => (isGoLive(a) ? 'land' : undefined) }
+    expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('ok')
+    fault = null
+    expect(eventsFor(u, 'recovery-approved')).toHaveLength(1)
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('done')
+  })
+
+  it('says unsure only when nothing can tell whether the link works, and a decline then stops it', async () => {
+    for (const landed of [true, false]) {
+      const { u, admin, id } = await asked()
+      fault = lastWriteThenReads(landed ? 'land' : 'throw', (a) => expects(a) === 'approved' || isUndo(a))
+      expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('unsure')
+      fault = null
+      expect((await caseOf(u))!.status).toBe(landed ? 'approved' : 'approving')
+      await declineRecovery(payload, { id, approver: admin.id })
+      expect((await caseOf(u))!).toMatchObject({ status: 'declined', linkHash: null })
+      expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
+      expect(await isOnFor(payload, u.id)).toBe(true)
+    }
+  })
+
+  it('lets the account ask again once a recovery left being approved has settled', async () => {
+    const { u, admin, id } = await asked()
+    fault = { update: (a) => (isCheck(a) || isUndo(a) ? 'throw' : undefined) }
+    expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('notSent')
+    fault = null
+    expect((await caseOf(u))!.status).toBe('approving')
+    await ask(u)
+    expect(await casesOf(u)).toBe(1)
+    await backdate(u, { approvedAt: new Date(Date.now() - 16 * 60_000).toISOString() })
+    await ask(u)
+    expect(await casesOf(u)).toBe(2)
+    expect((await caseOf(u))!.status).toBe('open')
+  })
+
+  it('records a holder’s cancel after the approval it stopped, and the approval’s link never works', async () => {
+    // Before the approval is recorded: the approval is refused and never recorded.
+    const first = await asked()
+    duringSend = async () => {
+      expect(await cancelAs(cancelTokenFor(first.u))).toBe('canceled')
+    }
+    expect(await reasonOf(approveRecovery(payload, { id: first.id, approver: first.admin.id }))).toBe('gone')
+    expect(eventsFor(first.u, 'recovery-approved')).toHaveLength(0)
+    expect(eventsFor(first.u, 'recovery-canceled').map((e) => e.detail)).toEqual([{ was: 'open', by: null, notified: false }])
+    expect(await useRecovery(payload, { token: tokenFor(first.u) })).toBe('expired')
+    // After it is recorded: refused, the cancel recorded after it, and the approver told.
+    const { u, admin, id } = await asked()
+    duringEvent = {
+      type: 'recovery-approved',
+      run: async () => {
+        expect(await cancelAs(cancelTokenFor(u))).toBe('canceled')
+      },
+    }
+    expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('gone')
+    expect((await caseOf(u))!).toMatchObject({ status: 'canceled', linkHash: null, cancelHash: null })
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
+    const order = events.filter((e) => e.user === u.id && (e.type === 'recovery-approved' || e.type === 'recovery-canceled')).map((e) => e.type)
+    expect(order).toEqual(['recovery-approved', 'recovery-canceled'])
+    expect(eventsFor(u, 'recovery-canceled')[0]!.detail).toEqual({ was: 'approved', by: admin.id, notified: true })
+    expect(mailFor(admin, 'canceled')).toHaveLength(1)
+    expect(await cancelAs(cancelTokenFor(u))).toBe('expired')
+    expect(await isOnFor(payload, u.id)).toBe(true)
+  })
+
+  it('makes a link sent by the mailbox alone work only once it was sent and recorded', async () => {
+    const u = await locked('member')
+    duringSend = async (m) => {
+      expect(await useRecovery(payload, { token: tokenOf(m) })).toBe('expired')
+    }
+    duringEvent = {
+      type: 'recovery-requested',
+      run: async () => {
+        expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
+      },
+    }
+    await ask(u)
+    expect(duringSend).toBeNull()
+    expect(duringEvent).toBeNull()
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('done')
+    // When the last write fails, the link never works and the account can ask again.
+    const v = await locked('member')
+    fault = { update: (a) => (isGoLive(a) ? 'throw' : undefined) }
+    await ask(v)
+    fault = null
+    expect((await caseOf(v))!.status).toBe('expired')
+    expect(await useRecovery(payload, { token: tokenFor(v) })).toBe('expired')
+    await ask(v)
+    expect(await casesOf(v)).toBe(2)
+    // A cancel while it is being sent stops it for good.
+    const w = await locked('member')
+    duringSend = async (m) => {
+      expect(await cancelAs(m.cancel!.split('/').pop()!)).toBe('canceled')
+    }
+    await ask(w)
+    expect((await caseOf(w))!).toMatchObject({ status: 'canceled', linkHash: null })
+    expect(await useRecovery(payload, { token: tokenFor(w) })).toBe('expired')
+    expect(eventsFor(w, 'recovery-canceled').map((e) => e.detail)).toEqual([{ was: 'link', by: null, notified: false }])
+    expect(await isOnFor(payload, w.id)).toBe(true)
   })
 })
 
@@ -1063,6 +1287,218 @@ describe('the holder’s cancel link', () => {
       const as = { overrideAccess: false, ...(user ? { user: user as never } : {}) }
       await expect(payload.find({ collection: 'mfa-recoveries' as never, where: { cancelHash: { equals: cancelHash } }, ...as })).rejects.toThrow()
       await expect(payload.count({ collection: 'mfa-recoveries' as never, where: { cancelHash: { exists: true } }, ...as })).rejects.toThrow()
+    }
+  })
+})
+
+describe('a stopped, finished or canceled answer only when the link is dead', () => {
+  const where = (a: any) => JSON.stringify(a.where)
+  const isDecline = (a: any) => a.data.status === 'declined'
+  const isCancelClaim = (a: any) => a.data.status === 'canceled' && where(a).includes('cancelHash')
+  const isSenderCancel = (a: any) => a.data.status === 'canceled' && !where(a).includes('cancelHash')
+  const isNoted = (status: string) => (a: any) => Boolean(a.data.cancelAskedAt) && where(a).includes(`"equals":"${status}"`)
+  const isClaim = (a: any) => a.data.status === 'approving'
+  const isUndo = (a: any) => a.data.status === 'open'
+  const isUse = (a: any) => a.data.status === 'used'
+  /** Fails the writes `match` names as `how`, and once one has, every read by id and any write `also` names. */
+  const thenReads = (match: (a: any) => boolean, how: 'throw' | 'land', also: (a: any) => boolean = () => false): Fault => {
+    const f: Fault = {
+      update: (a) => {
+        if (match(a)) {
+          f.find = true
+          return how
+        }
+        return f.find && also(a) ? 'throw' : undefined
+      },
+    }
+    return f
+  }
+  const messageOf = async (p: Promise<unknown>) => {
+    try {
+      await p
+      return 'ok'
+    } catch (error) {
+      return (error as Error).message
+    }
+  }
+  const cancelTokenFor = (u: U) => mail.filter((m) => m.to === u.email && m.cancel).at(-1)!.cancel!.split('/').pop()!
+  const reqFrom = async () => {
+    const req = (await createLocalReq({}, payload)) as PayloadRequest
+    ;(req as { context: Record<string, unknown> }).context = { testAddress: `203.0.113.${++n % 250}-${n}` }
+    return req
+  }
+  const cancel = async (u: U) => cancelRecovery(payload, { token: cancelTokenFor(u), req: await reqFrom() })
+  const press = async (u: U) => {
+    const req = await reqFrom()
+    ;(req as { headers: Headers }).headers = new Headers({ 'content-type': 'application/x-www-form-urlencoded' })
+    ;(req as unknown as { text: () => Promise<string> }).text = async () => new URLSearchParams({ token: cancelTokenFor(u) }).toString()
+    const post = (payload.collections.users!.config.endpoints as Endpoint[]).find((e) => e.path === '/mfa/recovery/cancel' && e.method === 'post')!
+    return post.handler(req)
+  }
+  const asked = async () => {
+    const u = await locked()
+    const admin = await locked('admin')
+    await ask(u)
+    return { u, admin, id: (await caseOf(u))!.id }
+  }
+
+  it('declines when its write lands with an error, and says unsure while the link may still work', async () => {
+    // Lands with an error: declined, the holder told, the link dead.
+    const landed = await approved()
+    fault = { update: (a) => (isDecline(a) ? 'land' : undefined) }
+    expect(await reasonOf(declineRecovery(payload, { id: (await caseOf(landed.u))!.id, approver: landed.admin.id }))).toBe('ok')
+    fault = null
+    expect(mailFor(landed.u, 'declined')).toHaveLength(1)
+    expect(eventsFor(landed.u, 'recovery-declined')).toHaveLength(1)
+    expect(await useRecovery(payload, { token: landed.token })).toBe('expired')
+    // Fails, with the read after it working or not: unsure, and declining again stops the link.
+    for (const f of [{ how: 'throw', reads: true }, { how: 'throw', reads: false }, { how: 'land', reads: false }] as const) {
+      const { u, admin, token } = await approved()
+      const id = (await caseOf(u))!.id
+      fault = f.reads ? { update: (a) => (isDecline(a) ? f.how : undefined) } : thenReads(isDecline, f.how)
+      expect({ f, reason: await reasonOf(declineRecovery(payload, { id, approver: admin.id })) }).toEqual({ f, reason: 'unsure' })
+      fault = null
+      expect((await caseOf(u))!.status).toBe(f.how === 'land' ? 'declined' : 'approved')
+      // Declined again: done, or already finished when the first one landed. Either way the link is dead.
+      expect(await reasonOf(declineRecovery(payload, { id, approver: admin.id }))).toBe(f.how === 'land' ? 'gone' : 'ok')
+      expect(await useRecovery(payload, { token })).toBe('expired')
+      expect(await isOnFor(payload, u.id)).toBe(true)
+    }
+  })
+
+  it('cancels when the cancel lands with an error, and never says expired while the link works', async () => {
+    // Lands with an error: canceled, recorded and the approver told.
+    const first = await approved()
+    fault = { update: (a) => (isCancelClaim(a) ? 'land' : undefined) }
+    expect(await cancel(first.u)).toBe('canceled')
+    fault = null
+    expect(eventsFor(first.u, 'recovery-canceled').map((e) => e.detail)).toEqual([{ was: 'approved', by: first.admin.id, notified: true }])
+    expect(mailFor(first.admin, 'canceled')).toHaveLength(1)
+    expect(await useRecovery(payload, { token: first.token })).toBe('expired')
+    // Known not to have landed: an error, and pressing again cancels.
+    const second = await approved()
+    fault = { update: (a) => (isCancelClaim(a) ? 'throw' : undefined) }
+    expect(await messageOf(cancel(second.u))).toMatch(/nothing was canceled/)
+    fault = null
+    expect((await caseOf(second.u))!.status).toBe('approved')
+    expect(await cancel(second.u)).toBe('canceled')
+    expect(await useRecovery(payload, { token: second.token })).toBe('expired')
+    // Not known either way: unsure, the page says so, and pressing again settles it.
+    for (const how of ['throw', 'land'] as const) {
+      const { u, token } = await approved()
+      fault = thenReads(isCancelClaim, how)
+      expect(await reasonOf(cancel(u))).toBe('unsure')
+      fault = null
+      expect((await caseOf(u))!.status).toBe(how === 'land' ? 'canceled' : 'approved')
+      expect(await cancel(u)).toBe(how === 'land' ? 'expired' : 'canceled')
+      expect(await useRecovery(payload, { token })).toBe('expired')
+    }
+    const { u } = await approved()
+    fault = thenReads(isCancelClaim, 'throw')
+    const page = await press(u)
+    fault = null
+    expect(page.status).toBe(500)
+    expect(await page.text()).toContain('it isn’t known whether the reset was canceled')
+  })
+
+  it('stops a link being sent when the cancel’s note lands with an error, and lets it go ahead when the note fails', async () => {
+    const first = await asked()
+    duringSend = async () => {
+      fault = { update: (a) => (isNoted('approving')(a) ? 'land' : undefined) }
+      expect(await cancel(first.u)).toBe('canceled')
+      fault = null
+    }
+    expect(await reasonOf(approveRecovery(payload, { id: first.id, approver: first.admin.id }))).toBe('gone')
+    expect((await caseOf(first.u))!).toMatchObject({ status: 'canceled', linkHash: null })
+    expect(await useRecovery(payload, { token: tokenFor(first.u) })).toBe('expired')
+    const second = await asked()
+    duringSend = async () => {
+      fault = { update: (a) => (isNoted('approving')(a) ? 'throw' : undefined) }
+      expect(await messageOf(cancel(second.u))).toMatch(/nothing was canceled/)
+      fault = null
+    }
+    expect(await reasonOf(approveRecovery(payload, { id: second.id, approver: second.admin.id }))).toBe('ok')
+    expect(await useRecovery(payload, { token: tokenFor(second.u) })).toBe('done')
+  })
+
+  it('says finished when the note after a used link lands with an error', async () => {
+    const { u, token } = await approved()
+    expect(await useRecovery(payload, { token })).toBe('done')
+    fault = { update: (a) => (isNoted('used')(a) ? 'land' : undefined) }
+    expect(await cancel(u)).toBe('finished')
+    fault = null
+    expect((await caseOf(u))!.cancelAskedAt).toBeTruthy()
+  })
+
+  it('records the holder’s cancel when the sender’s write ending it lands with an error', async () => {
+    const { u, admin, id } = await asked()
+    duringSend = async () => {
+      expect(await cancel(u)).toBe('canceled')
+      fault = { update: (a) => (isSenderCancel(a) ? 'land' : undefined) }
+    }
+    expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('gone')
+    fault = null
+    expect((await caseOf(u))!).toMatchObject({ status: 'canceled', linkHash: null })
+    expect(eventsFor(u, 'recovery-canceled').map((e) => e.detail)).toEqual([{ was: 'open', by: null, notified: false }])
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
+  })
+
+  it('approves when its first write lands with an error, and otherwise says what the approver can really do', async () => {
+    // Lands with an error: approved, and the link works.
+    const first = await asked()
+    fault = { update: (a) => (isClaim(a) ? 'land' : undefined) }
+    expect(await reasonOf(approveRecovery(payload, { id: first.id, approver: first.admin.id }))).toBe('ok')
+    fault = null
+    expect(await useRecovery(payload, { token: tokenFor(first.u) })).toBe('done')
+    // Known not to have landed, or landed and put back: open, and approving again works.
+    for (const f of [{ update: (a: any) => (isClaim(a) ? 'throw' : undefined) } as Fault, thenReads(isClaim, 'land')]) {
+      const { u, admin, id } = await asked()
+      fault = f
+      expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('notSent')
+      fault = null
+      expect((await caseOf(u))!.status).toBe('open')
+      expect(mailFor(u, 'link')).toHaveLength(0)
+      expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('ok')
+      expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('done')
+    }
+    // Landed and can't be put back: no link works, and the answer says to ask again after it settles.
+    const last = await asked()
+    fault = thenReads(isClaim, 'land', isUndo)
+    const message = await messageOf(approveRecovery(payload, { id: last.id, approver: last.admin.id }))
+    fault = null
+    expect(message).toContain('15 minutes')
+    expect((await caseOf(last.u))!.status).toBe('approving')
+    expect(mailFor(last.u, 'link')).toHaveLength(0)
+    expect(await isOnFor(payload, last.u.id)).toBe(true)
+  })
+
+  it('tells the approver to ask again after it settles when a link went out and can’t be undone', async () => {
+    const { u, admin, id } = await asked()
+    fault = { update: (a) => (('cancelAskedAt' in a.data && a.data.cancelAskedAt === null) || isUndo(a) ? 'throw' : undefined) }
+    const message = await messageOf(approveRecovery(payload, { id, approver: admin.id }))
+    fault = null
+    expect(message).toContain('15 minutes')
+    expect(message).not.toMatch(/^The link couldn’t be sent/)
+    expect((await caseOf(u))!.status).toBe('approving')
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
+  })
+
+  it('resets when the link’s use lands with an error, and says failed, never expired, while the link may still work', async () => {
+    const first = await approved()
+    fault = { update: (a) => (isUse(a) ? 'land' : undefined) }
+    expect(await useRecovery(payload, { token: first.token })).toBe('done')
+    fault = null
+    expect(await isOnFor(payload, first.u.id)).toBe(false)
+    for (const f of [{ how: 'throw', reads: true }, { how: 'throw', reads: false }, { how: 'land', reads: false }] as const) {
+      const { u, token } = await approved()
+      fault = f.reads ? { update: (a) => (isUse(a) ? f.how : undefined) } : thenReads(isUse, f.how)
+      expect({ f, used: await useRecovery(payload, { token }) }).toEqual({ f, used: 'failed' })
+      fault = null
+      expect(await isOnFor(payload, u.id)).toBe(true)
+      expect((await caseOf(u))!.status).toBe('approved')
+      expect(eventsFor(u, 'recovery-refused').at(-1)!.detail).toMatchObject({ linkRestored: f.reads ? true : null })
+      expect(await useRecovery(payload, { token })).toBe('done')
+      expect(await isOnFor(payload, u.id)).toBe(false)
     }
   })
 })
