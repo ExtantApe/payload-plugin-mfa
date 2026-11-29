@@ -18,9 +18,13 @@ MFA for Payload: sign in with a passkey, or with an authenticator code after the
 
 **On its own:** it adds its own `mfa-state` and tries collections beside your users collection. Your server code calls `signIn`, `start`, `confirm` and `verify`, and your site builds the pages. API keys can't be on the same collection.
 
+**Needs:** Payload `^3.90.0` as a peer dependency. No other EXTANT APE plugin is required.
+
 **Works with:**
 - **Hats:** use `isOnFor` and `verify` as Hats' `stepUp` (the two lines are under "Using it"), so switching into a sensitive hat asks for the same authenticator code.
 - **Audit Trail:** pass `onEvent` through Audit Trail's `fromPluginEvent`. MFA's own state writes skip collection hooks, so these events are the only record the trail gets.
+
+**Color Theory:** none needed. It has no screens of its own, and its collections use Payload's standard admin, which takes Color Theory's admin colors when its `applyToAdmin` option is on.
 
 **Family:** It's part of the **Identity** family (a working draft): plugins designed to sit together for accounts and access.
 
