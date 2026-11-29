@@ -40,7 +40,7 @@ export const keysOf = (payload: Payload): Keys => {
  */
 export type Loaded = { docId: string | number | null; state: MfaState }
 
-export const STATE_FIELDS = ['secret', 'pending', 'enabledAt', 'lastStep', 'recovery', 'verifiedAt', 'sessions', 'emailCode', 'emailCodeExpires', 'emailBlockedUntil', 'enrollUntil', 'resetAt', 'turnedOffAt', 'version'] as const
+export const STATE_FIELDS = ['secret', 'pending', 'enabledAt', 'lastStep', 'recovery', 'verifiedAt', 'sessions', 'emailCode', 'emailCodeExpires', 'emailBlockedUntil', 'enrollUntil', 'resetAt', 'turnedOffAt', 'passwordSetAt', 'passwordResetsBlockedUntil', 'version'] as const
 
 export async function loadState(payload: Payload, userId: string | number, req?: PayloadRequest): Promise<Loaded> {
   const o = optionsOf(payload)
@@ -121,7 +121,7 @@ export async function saveIfUnchanged(payload: Payload, userId: string | number,
  */
 async function builtIn(payload: Payload, kind: LimitKind, key: string): Promise<boolean> {
   const o = optionsOf(payload)
-  const max = kind.startsWith('emailCode') ? o.limits.emailCode : kind.startsWith('passkey') ? o.limits.passkey : o.limits.code
+  const max = kind.startsWith('emailCode') ? o.limits.emailCode : kind.startsWith('passkey') ? o.limits.passkey : kind.startsWith('recovery') ? o.limits.recovery : o.limits.code
   const keyHash = createHash('sha256').update(`${payload.secret}|mfa|${kind}|${key}`).digest('hex')
   const now = Date.now()
   const at = new Date(now).toISOString()
@@ -145,10 +145,19 @@ export async function clearAccountTries(payload: Payload, userId: string | numbe
 }
 
 /** True to allow. Refuses on any error (fails closed). */
-export async function allowed(payload: Payload, kind: 'code' | 'emailCode' | 'passkey' | 'passkeyOptions', userId: string | number | null, req?: PayloadRequest, opts: { addressAlreadyCounted?: boolean } = {}): Promise<boolean> {
+export async function allowed(payload: Payload, kind: 'code' | 'emailCode' | 'passkey' | 'passkeyOptions' | 'recovery', userId: string | number | null, req?: PayloadRequest, opts: { addressAlreadyCounted?: boolean } = {}): Promise<boolean> {
   const o = optionsOf(payload)
   const check = async (k: LimitKind, key: string) => (o.limit ? (await o.limit({ kind: k, key, req })) === true : builtIn(payload, k, key))
   try {
+    if (kind === 'recovery') {
+      // Counted per account and address together, so asking from one address can't use up the holder's own tries
+      // from another. Callers with no known address share the account's one bucket.
+      const address = req && o.clientAddress ? o.clientAddress(req) : null
+      if (userId === null) return false
+      if (!(await check('recovery', address ? `account:${String(userId)}|address:${address}` : `account:${String(userId)}`))) return false
+      if (address && !(await check('recovery-address', `address:${address}`))) return false
+      return true
+    }
     if (userId !== null && !(await check(kind, `account:${String(userId)}`))) return false
     // A sign-in that already counted its address (the first check) counts only the account here: one try per sign-in.
     if (opts.addressAlreadyCounted) return true
@@ -270,6 +279,16 @@ export function sessionBeforeReset(state: MfaState, user: MfaUser): boolean {
   return !Number.isFinite(made) || made < new Date(state.resetAt).getTime()
 }
 
+/** Password resets refused for a while after a recovery by emailed link alone. */
+export const resetsBlocked = (s: MfaState, now = Date.now()) => Boolean(s.passwordResetsBlockedUntil && new Date(s.passwordResetsBlockedUntil).getTime() > now)
+
+/** A password set through the mailbox since the account last gave its second step (or set it up). */
+export function passwordSetSinceSecondStep(s: MfaState): boolean {
+  if (!s.passwordSetAt) return false
+  const proved = Math.max(s.verifiedAt ? new Date(s.verifiedAt).getTime() : 0, s.enabledAt ? new Date(s.enabledAt).getTime() : 0)
+  return !(proved > new Date(s.passwordSetAt).getTime())
+}
+
 export const inEnrollWindow = (s: MfaState, now = Date.now()) => Boolean(s.enrollUntil && new Date(s.enrollUntil).getTime() > now)
 
 // ------------------------------------------------------------------------------------------------
@@ -296,7 +315,7 @@ export async function hasUnmovedState(payload: Payload, o: Resolved, userId: str
 /** A refusal a site can show, with a stable reason. */
 export class MfaRefused extends Error {
   constructor(
-    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys',
+    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys' | 'recoveryOff' | 'notAllowed' | 'gone' | 'notSent',
     message: string,
   ) {
     super(message)

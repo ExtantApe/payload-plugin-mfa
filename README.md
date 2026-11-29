@@ -2,7 +2,7 @@
 
 MFA for Payload: sign in with a passkey, or with an authenticator code after the password. Emailed and recovery codes are backups, each used once, limited per account, and required by a rule you set.
 
-**Status:** early. 0.1.0 is on npm (2026-11-13). The `moveLegacyState` fixes and passkeys under Unreleased in the changelog are not released yet. Passkeys have been tested only against a software authenticator in the test suite, never on a real device or in a browser. 88 tests pass against a real Payload 3.92 with an in-memory MongoDB, covering every factor, replays, the limits (including 40 tries at once), remembered browsers, per-session expiry, the required rule, the login endpoint, and races with Payload's own sign-in (a sign-in begun earlier can't undo two-step or reuse a code). It's extracted from the version a live site runs, but this package itself isn't in use on any site yet, and it has no screens of its own: your site builds the sign-in and settings pages.
+**Status:** early. 0.2.1 is the latest release. Recovery, under Unreleased in the changelog, is not released yet and no site uses it. Passkeys have been tested only against a software authenticator in the test suite, never on a real device or in a browser. 137 tests pass against a real Payload 3.92 with an in-memory MongoDB, covering every factor, replays, the limits (including 40 tries at once), remembered browsers, per-session expiry, the required rule, the login endpoint, races with Payload's own sign-in, passkeys, and recovery with every refusal (nobody signed in, the person themselves, the wrong role, another location, an approver without two-step, used and expired links, a rule that throws, email that can't be sent, a password reset after a recovery by link alone). It's extracted from the version a live site runs, and it has no screens of its own: your site builds the sign-in, settings and recovery pages.
 
 ## What it does
 
@@ -12,11 +12,12 @@ MFA for Payload: sign in with a passkey, or with an authenticator code after the
 - **Required by your rule.** `requiredFor` decides who must have it. It's checked at sign-in, on every refresh, and on every request for open sessions, and if it throws the account counts as required. A required account that hasn't enrolled can't sign in, so a stolen password can't enrol its own phone. Staff can open a short window with `allowEnrollment`.
 - **Remembered browsers.** After a code, the site can set a cookie so the password alone works for 24 hours. A new password or a new app ends it. A session can't outlive the code it came from, counted per session, so one device's code never extends another.
 - **After a password reset,** emailed codes are off for 24 hours, since the mailbox has just proved itself. The plugin does this by itself after Payload's `resetPassword`.
+- **A way back.** With `recovery` set, someone who lost their app and recovery codes asks by email, a second person approves it where your rule says so, and a single-use link resets two-step. The holder is told, every session ends, and each recovery is kept on record.
 - **Nothing readable.** The secret is sealed with AES-256-GCM, using a key derived from your app secret. Codes are stored hashed. The state lives in its own `mfa-state` collection (one document per account), hidden from every API read and never written by Payload's sign-in.
 
 ## On its own, and with others
 
-**On its own:** it adds its own `mfa-state` and tries collections beside your users collection. Your server code calls `signIn`, `start`, `confirm` and `verify`, and your site builds the pages. API keys can't be on the same collection.
+**On its own:** it adds its own `mfa-state` and tries collections beside your users collection (plus `mfa-recoveries` when recovery is on). Your server code calls `signIn`, `start`, `confirm` and `verify`, and your site builds the pages. API keys can't be on the same collection.
 
 **Needs:** Payload `^3.90.0` as a peer dependency. No other EXTANT APE plugin is required.
 
@@ -90,6 +91,39 @@ mfa({ passkeys: { rpID: 'example.com', origins: ['https://example.com'], rpName:
 - **Events:** `passkey-added`, `passkey-removed`, `passkey-renamed`, `passkey-signed-in` and `passkey-refused`. None carry a key, a credential id, a name or an address.
 - **Not covered:** attestation checks, Hats step-up with a passkey, and any screen. An account that must have two-step and has only a passkey can't sign in with its password; it uses the passkey.
 
+## Recovery
+
+Off until you set `recovery`. It's for someone who lost their authenticator app and their recovery codes, or their only passkey. A single-use emailed link resets two-step, and for the accounts you choose a second person has to approve it first.
+
+```ts
+const rank = { member: 1, staff: 2, admin: 3 }
+
+mfa({
+  recovery: {
+    link: (token) => `https://example.com/recover/${token}`,
+    // Mailbox only for members who chose it on their settings page. Everyone else needs an approver.
+    needsApproval: ({ account }) => !(account.role === 'member' && account.mailboxRecovery === true),
+    // An admin at the same location who ranks at least as high as the account.
+    canApprove: ({ approver, account }) =>
+      approver.role === 'admin' && approver.site === account.site && rank[approver.role] >= rank[account.role],
+  },
+})
+```
+
+- **Ask:** call `requestRecovery(payload, { email, req })` from your lost-my-code form. It answers at once, before it looks anything up, so the answer is the same and takes the same time whatever the address. Say "if that account uses two-step, we've sent instructions". The work then runs through `after`, which by default starts it without waiting. If your host stops work once the response is sent (serverless functions often do), pass its own hook, such as Next's `after` from `next/server`. Each account gets 3 requests per 15 minutes (`limits.recovery`) from each client address, counted per account and address together when `clientAddress` gives one, and per account alone when it doesn't. With an address, each address also gets 3 across all accounts. One recovery at a time per account.
+- **Who needs a second person:** `needsApproval`. Only an exact `false` sends the link straight to the account's own address. Any other answer, a thrown error or no rule at all means an approver is needed. The holder then gets a notice that someone asked, and nothing else changes. Keep the mailbox-only route for accounts whose holders chose it, since it trusts the mailbox alone.
+- **The mailbox alone, and password resets.** A link sent straight to the account isn't sent while emailed codes are blocked after a password reset (`emailBlockHours`, 24 by default), nor at all once a password has been set through the mailbox, until the account signs in with its second step again. After a recovery by link alone, password resets are refused for `emailBlockHours`, or until the window to set up again closes if that's later. Payload's `resetPassword` answers with its usual expired-link error and the plugin sends a `password-reset-refused` event. Before a reset through your own form, check `passwordResetAllowed(payload, { userId })`. A recovery a second person approved doesn't block resets.
+- **Who may approve:** `canApprove`. Only an exact `true` passes. Any other answer or a thrown error refuses, and with no rule nobody can approve. The plugin always refuses an approver who is the account itself, and by default one with no second step of their own (no authenticator app and no passkey); `approverNeedsTwoStep: false` turns that off. Have the rule pass only approvers who rank at least as high as the account. If one person can hold several accounts on your site, check for that in this rule. The rule is checked again when the link is used, so an approver who has since lost the right can't have their link used.
+- **An account someone else looks after** (a child's, say): keep `needsApproval` on for it, and have `canApprove` pass only the person your site has on record for that account. The plugin knows nothing about how your site links them. If the account's own address can't take mail, your own `send` decides where the link goes.
+- **Approve or decline:** `listRecoveries(payload, { approver })` gives the open recoveries that person may act on. `approveRecovery(payload, { id, approver, note })` emails the link. `declineRecovery(payload, { id, approver })` ends the recovery, a link already sent stops working, and the holder is told. `approver` is the signed-in person's id, and `note` is their own line on how they checked who the person is. A refusal is always `MfaRefused` with reason `notAllowed`, whether or not the recovery exists. An approver has 72 hours (`approveWithinHours`).
+- **Use:** your page at `link(token)` shows a button, and the button calls `useRecovery(payload, { token })`. Don't call it when the page loads, because mail scanners open links. It returns `done`, `expired` (unknown, used, declined, out of time, or an approver who may no longer approve, without saying which) or `failed`. The link works once, for 24 hours (`linkHours`). `done` means every part of the reset was written: the app, recovery codes and passkeys are gone, every session has ended, and the account has 24 hours (`enrollHours`) to set up again. `failed` means some part wasn't, and the link still works, so pressing it again finishes the reset.
+- **It fails closed.** If the notice or the link can't be sent, or your `onEvent` throws while a request or an approval is being recorded, nothing is opened or approved. A message is sent before its event is recorded, so if the event can't be recorded, the link that went out no longer works. With no `send` of your own and no email adapter, nothing is sent, because Payload would write a working link to the server log.
+- **The holder is told** when someone asks (where an approver is needed), by the link itself, when an approver declines, and once two-step has been reset. Pass `send` for your own wording and sender. It gets `{ kind, to, account, approver, link, hours, resetsBlockedUntil }`, where `kind` is `link`, `requested`, `declined`, `completed` or `password-reset`. The default is plain English through `payload.sendEmail`.
+- **The record.** Each recovery stays in the hidden `mfa-recoveries` collection: whose account, who approved or declined it, when, how (`approved` or `link`) and the approver's note. Only the link's hash is kept. The collection is closed to every REST and Local API read and write, and left out of GraphQL. The events are `recovery-requested`, `recovery-approved`, `recovery-declined`, `recovery-refused`, `recovery-completed` and `password-reset-refused`, plus the `reset` that `resetFor` sends. None carry a token or an address. (`recovery-used` and `recovery-renewed` are about recovery codes.)
+- **After a password reset.** Payload's own forgot-password link works once and expires. A reset changes the password only: an account with two-step still needs its second step to sign in, and emailed codes stay off for `emailBlockHours`. With `recovery` set, after Payload's `resetPassword` the plugin also ends every session except the one the reset made, emails the holder and sends a `password-reset` event. After a reset through your own form, call `afterPasswordReset(payload, { userId, keepSession })`.
+- **MongoDB only.** Each step of a recovery is one conditional write, and one recovery per account rests on a unique index on the `liveKey` field of `mfa-recoveries`. Both have been tested only with Payload's MongoDB adapter. Make sure that index exists before you turn recovery on: the MongoDB adapter builds it at start unless index building is off, and if you build indexes yourself, include it.
+- **Not covered:** a link for the holder to cancel a recovery, a waiting period after one, messages to approvers (use the `recovery-requested` event) and any screen.
+
 ## Moving from state kept on the account
 
 If your site kept two-step state in a group on the account (the first site did, as `twoStep`):
@@ -108,7 +142,7 @@ Until an account's old state is moved, that account can't sign in, so nothing ru
 - **The plugin's own state writes go straight to the database,** so collection hooks (an audit trail's included) don't see them; `onEvent` is the record.
 - **The try limit orders tries by each server's clock.** If your servers' clocks disagree, a burst could get a few extra tries through. Keep clocks in sync (they are on any managed host).
 - **Old tries are deleted** as new ones arrive, so the try table stays small.
-- **The emailed code's default wording is English.** Pass `sendEmailCode` for your own.
+- **The emailed code's default wording is English.** Pass `sendEmailCode` for your own. The same goes for recovery messages and `recovery.send`.
 
 ## Commands
 
