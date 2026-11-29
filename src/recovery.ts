@@ -3,20 +3,23 @@ import { createHash, randomBytes } from 'node:crypto'
 import type { Payload, PayloadRequest } from 'payload'
 
 import { afterPasswordSet, resetFor } from './api.js'
-import { allowed, emailBlocked, emit, isOnState, loadState, loadUser, MfaRefused, optionsOf } from './core.js'
+import { allowed, emailBlocked, emit, isOnState, loadState, loadUser, MfaRefused, optionsOf, passwordSetSinceSecondStep, resetsBlocked } from './core.js'
 import { hasPasskeys } from './passkeys.js'
 import type { MfaEvent, MfaUser, RecoveryMessage, Resolved } from './types.js'
 
 /**
  * Recovery for someone who lost their second step, and the notice after a password reset.
  *
- * 1. **Ask.** `requestRecovery` takes an email address and answers the same whatever it is. For an account with a
- *    second step it opens a recovery. Where the site's `needsApproval` says exactly `false`, the link goes straight to
- *    the account's own address. Everyone else waits for an approver, and the holder is told that someone asked.
- * 2. **Approve.** `approveRecovery` needs a second person: the site's `canApprove` must answer exactly `true`, and the
- *    approver is never the account itself. The link then goes to the account's own address. Only its hash is kept.
- * 3. **Use.** `useRecovery` takes the link's token once. It runs `resetFor` (app, recovery codes and passkeys cleared,
- *    every session ended, a window to set up again), tells the holder, and records who approved it and how.
+ * 1. **Ask.** `requestRecovery` takes an email address and answers at once, the same whatever it is, then does the
+ *    work. For an account with a second step it opens a recovery. Where the site's `needsApproval` says exactly
+ *    `false`, the link goes straight to the account's own address. Everyone else waits for an approver, and the holder
+ *    is told that someone asked.
+ * 2. **Approve.** `approveRecovery` needs a second person: the site's `canApprove` must answer exactly `true`, the
+ *    approver is never the account itself, and by default has a second step of their own. The link then goes to the
+ *    account's own address. Only its hash is kept.
+ * 3. **Use.** `useRecovery` takes the link's token once, after checking the approver again. It runs `resetFor` (app,
+ *    recovery codes and passkeys cleared, every session ended, a window to set up again), tells the holder, and
+ *    records who approved it and how. After a recovery by link alone, password resets wait.
  *
  * Every move is one conditional write that names the status it expects, so two approvals, or two presses of the link,
  * can't both land. Anything that can't be checked, logged or sent leaves the recovery where it was.
@@ -115,9 +118,13 @@ const WORDS: Record<RecoveryMessage['kind'], (m: Omit<RecoveryMessage, 'payload'
     subject: 'Someone asked to reset two-step sign-in',
     text: `Someone asked to reset two-step sign-in on your account. Nothing has changed. Another person has to approve it within ${m.hours} hours, and then a link comes to this address.\n\nIf you didn't ask, tell the site's staff.`,
   }),
-  completed: () => ({
+  declined: () => ({
+    subject: 'Your request to reset two-step sign-in was declined',
+    text: 'A request to reset two-step sign-in on your account was declined, so nothing has changed. Any link already sent no longer works.\n\nIf you still need help signing in, contact the site’s staff.',
+  }),
+  completed: (m) => ({
     subject: 'Two-step sign-in was reset',
-    text: 'Two-step sign-in on your account was reset, and every device was signed out. Sign in and set it up again.\n\nIf this wasn’t you, change your password and tell the site’s staff.',
+    text: `Two-step sign-in on your account was reset, and every device was signed out. Sign in and set it up again.${m.resetsBlockedUntil ? `\n\nPassword resets are paused until ${new Date(m.resetsBlockedUntil).toUTCString()}.` : ''}\n\nIf this wasn’t you, change your password and tell the site’s staff.`,
   }),
   'password-reset': () => ({
     subject: 'Your password was changed',
@@ -148,29 +155,41 @@ async function liveCase(payload: Payload, o: On, userId: string, now: number): P
 }
 
 /**
- * Asks for a recovery by email address. Answers the same (nothing) whether or not the address has an account, has a
- * second step, already has a recovery waiting or has asked too often, so the caller always says "if that account uses
- * two-step, we've sent instructions". Limited per account.
+ * Asks for a recovery by email address. Answers at once with nothing, before looking anything up, so the answer takes
+ * the same time whether or not the address has an account, has a second step, already has a recovery waiting or has
+ * asked too often. The caller always says "if that account uses two-step, we've sent instructions". The work then runs
+ * through the site's `after` (default: started without waiting). Limited per account and client address together.
  */
 export async function requestRecovery(payload: Payload, args: { email: unknown; req?: PayloadRequest }): Promise<void> {
   const o = on(payload)
-  const r = o.recovery
   const email = typeof args.email === 'string' ? args.email.trim().toLowerCase() : ''
   if (!email) return
+  const work = () => openRecovery(payload, o, email, args.req)
   try {
-    const found = (await payload.find({ pagination: false, collection: o.users as never, where: { email: { equals: email } }, limit: 1, depth: 0, overrideAccess: true, ...withReq(args.req) })).docs[0] as unknown as MfaUser | undefined
+    if (o.recovery.after) o.recovery.after(work)
+    else void work()
+  } catch (error) {
+    payload.logger.error({ err: error, msg: 'mfa: a recovery request couldn’t be started' })
+  }
+}
+
+/** The work behind `requestRecovery`. Never throws: whatever went wrong is logged, and nothing is left open by it. */
+async function openRecovery(payload: Payload, o: On, email: string, req?: PayloadRequest): Promise<void> {
+  const r = o.recovery
+  try {
+    const found = (await payload.find({ pagination: false, collection: o.users as never, where: { email: { equals: email } }, limit: 1, depth: 0, overrideAccess: true, ...withReq(req) })).docs[0] as unknown as MfaUser | undefined
     if (!found) return
     const id = String(found.id)
-    const { state } = await loadState(payload, found.id, args.req)
+    const { state } = await loadState(payload, found.id, req)
     // Nothing to recover: an account with no second step signs in with its password.
-    if (!isOnState(state) && !(o.passkeyConfig && (await hasPasskeys(payload, found.id, args.req)))) return
-    if (!(await allowed(payload, 'recovery', found.id, args.req))) return
+    if (!isOnState(state) && !(o.passkeyConfig && (await hasPasskeys(payload, found.id, req)))) return
+    if (!(await allowed(payload, 'recovery', found.id, req))) return
     const now = Date.now()
     if (await liveCase(payload, o, id, now)) return
 
     let approval = true
     try {
-      approval = r.needsApproval ? (await r.needsApproval({ account: bare(found), req: args.req })) !== false : true
+      approval = r.needsApproval ? (await r.needsApproval({ account: bare(found), req })) !== false : true
     } catch (error) {
       payload.logger.error({ err: error, msg: 'mfa: needsApproval failed, so this recovery needs an approver' })
     }
@@ -181,9 +200,9 @@ export async function requestRecovery(payload: Payload, args: { email: unknown; 
     if (approval) {
       const doc = (await payload.db.create({ collection: o.recoveries, data: { ...base, status: 'open', expiresAt: new Date(now + r.approveWithinHours * HOUR).toISOString() } })) as unknown as Case
       try {
-        // Logged and told first: a recovery nobody was told about isn't left open.
-        await emit(payload, { type: 'recovery-requested', user: id, req: args.req, detail: { approval: true } })
-        await deliver(payload, o, { kind: 'requested', to: account.email, account, hours: r.approveWithinHours, req: args.req })
+        // Told first, then logged: a recovery nobody was told about isn't left open, and nothing is logged that didn't happen.
+        await deliver(payload, o, { kind: 'requested', to: account.email, account, hours: r.approveWithinHours, req })
+        await emit(payload, { type: 'recovery-requested', user: id, req, detail: { approval: true } })
       } catch (error) {
         await undo(doc)
         throw error
@@ -191,20 +210,52 @@ export async function requestRecovery(payload: Payload, args: { email: unknown; 
       return
     }
 
-    // The mailbox alone: not while it has just proved itself for a password reset.
-    if (emailBlocked(state, now)) return
+    // The mailbox alone, never while it has just proved itself, and never on a password it set itself: a password set
+    // through the mailbox since the account last gave its second step needs an approver.
+    if (emailBlocked(state, now) || passwordSetSinceSecondStep(state)) return
     const token = randomBytes(32).toString('base64url')
     const doc = (await payload.db.create({ collection: o.recoveries, data: { ...base, status: 'approved', how: 'link', linkHash: hashOf(payload, token), linkExpires: new Date(now + r.linkHours * HOUR).toISOString() } })) as unknown as Case
     try {
-      await emit(payload, { type: 'recovery-requested', user: id, req: args.req, detail: { approval: false } })
-      await deliver(payload, o, { kind: 'link', to: account.email, account, link: r.link(token), hours: r.linkHours, req: args.req })
+      await deliver(payload, o, { kind: 'link', to: account.email, account, link: r.link(token), hours: r.linkHours, req })
+      await emit(payload, { type: 'recovery-requested', user: id, req, detail: { approval: false } })
     } catch (error) {
       await undo(doc)
       throw error
     }
   } catch (error) {
-    // The same answer whatever went wrong. A duplicate (two requests at once) lands here too.
+    // A duplicate (two requests at once) lands here too.
     payload.logger.error({ err: error, msg: 'mfa: a recovery request didn’t go through; nothing was left open by it' })
+  }
+}
+
+/**
+ * Whether this approver may act for this account: never the account itself, a second step of their own unless the
+ * site turned that off, and an exact `true` from the site's `canApprove`. Anything that throws refuses.
+ */
+async function mayApprove(payload: Payload, o: On, approver: MfaUser, account: MfaUser, req?: PayloadRequest): Promise<boolean> {
+  if (String(approver.id) === String(account.id) || !o.recovery.canApprove) return false
+  try {
+    if (o.recovery.approverNeedsTwoStep) {
+      const { state } = await loadState(payload, approver.id, req)
+      if (!isOnState(state) && !(o.passkeyConfig && (await hasPasskeys(payload, approver.id, req)))) return false
+    }
+    return (await o.recovery.canApprove({ approver, account, req })) === true
+  } catch (error) {
+    payload.logger.error({ err: error, msg: 'mfa: an approver check failed, so the approver was refused' })
+    return false
+  }
+}
+
+/**
+ * Whether a password reset may go ahead for this account now. Refused for a while after a recovery by emailed link
+ * alone. Payload's own `resetPassword` is checked by the plugin; call this before a reset through your own form.
+ */
+export async function passwordResetAllowed(payload: Payload, args: { userId: string | number; req?: PayloadRequest }): Promise<boolean> {
+  try {
+    const { state } = await loadState(payload, args.userId, args.req)
+    return !resetsBlocked(state)
+  } catch {
+    return false
   }
 }
 
@@ -216,14 +267,7 @@ async function authorize(payload: Payload, o: On, args: { id: unknown; approver:
   const approver = await accountOf(payload, o, args.approver, args.req)
   const doc = await cases.byId(payload, o, args.id)
   const account = doc ? await accountOf(payload, o, doc.user, args.req) : null
-  let ok = false
-  if (approver && doc && account && String(approver.id) !== String(account.id)) {
-    try {
-      ok = o.recovery.canApprove ? (await o.recovery.canApprove({ approver, account, req: args.req })) === true : false
-    } catch (error) {
-      payload.logger.error({ err: error, msg: 'mfa: canApprove failed, so the approver was refused' })
-    }
-  }
+  const ok = Boolean(approver && doc && account) && (await mayApprove(payload, o, approver!, account!, args.req))
   if (!ok) {
     await note(payload, { type: 'recovery-refused', user: doc?.user ?? '', req: args.req, detail: { step, by: approver ? String(approver.id) : null } })
     throw new MfaRefused('notAllowed', NOT_ALLOWED)
@@ -241,12 +285,7 @@ export async function listRecoveries(payload: Payload, args: { approver: unknown
   for (const doc of open) {
     if (doc.user === String(approver.id)) continue
     const account = await accountOf(payload, o, doc.user, args.req)
-    if (!account) continue
-    try {
-      if ((await o.recovery.canApprove({ approver, account, req: args.req })) !== true) continue
-    } catch {
-      continue
-    }
+    if (!account || !(await mayApprove(payload, o, approver, account, args.req))) continue
     out.push({ id: String(doc.id), account: doc.user, requestedAt: iso(doc.requestedAt), expiresAt: iso(doc.expiresAt) })
   }
   return out
@@ -277,9 +316,9 @@ export async function approveRecovery(payload: Payload, args: { id: unknown; app
   })
   if (!claimed) throw new MfaRefused('gone', 'That recovery is no longer waiting for approval.')
   try {
-    // Nobody has the link until both of these are done.
-    await emit(payload, { type: 'recovery-approved', user: doc.user, req: args.req, detail: { by: String(approver.id) } })
+    // Sent, then logged. If the log fails, the approval is undone and the link that went out no longer works.
     await deliver(payload, o, { kind: 'link', to: account.email ?? null, account: { id: account.id, email: account.email ?? null }, approver: String(approver.id), link: r.link(token), hours: r.linkHours, req: args.req })
+    await emit(payload, { type: 'recovery-approved', user: doc.user, req: args.req, detail: { by: String(approver.id) } })
   } catch (error) {
     payload.logger.error({ err: error, msg: 'mfa: an approved recovery couldn’t be logged or sent, so it is open again' })
     // Back to open, only if it is still this approval.
@@ -288,37 +327,77 @@ export async function approveRecovery(payload: Payload, args: { id: unknown; app
   }
 }
 
-/** An approver turns a recovery down, open or already approved. Its link stops working at once. Same rule as approving. */
+/**
+ * An approver turns a recovery down, open or already approved. Its link stops working at once, and the holder is told.
+ * Same rule as approving. A notice that can't be sent is logged, and the event says `notified: false`.
+ */
 export async function declineRecovery(payload: Payload, args: { id: unknown; approver: unknown; req?: PayloadRequest }): Promise<void> {
   const o = on(payload)
-  const { doc, approver } = await authorize(payload, o, args, 'decline')
+  const { doc, approver, account } = await authorize(payload, o, args, 'decline')
   const claimed = await cases.move(payload, o, [{ id: { equals: doc.id } }, { status: { in: ['open', 'approved'] } }], { status: 'declined', linkHash: null, liveKey: closed(), declinedBy: String(approver.id), declinedAt: new Date().toISOString() })
   if (!claimed) throw new MfaRefused('gone', 'That recovery has already finished.')
-  await note(payload, { type: 'recovery-declined', user: doc.user, req: args.req, detail: { by: String(approver.id) } })
+  let notified = false
+  try {
+    await deliver(payload, o, { kind: 'declined', to: account.email ?? null, account: { id: account.id, email: account.email ?? null }, approver: String(approver.id), req: args.req })
+    notified = true
+  } catch (error) {
+    payload.logger.error({ err: error, msg: 'mfa: a recovery was declined, but the holder couldn’t be told' })
+  }
+  await note(payload, { type: 'recovery-declined', user: doc.user, req: args.req, detail: { by: String(approver.id), notified } })
+}
+
+/** Whether every part of a reset that began at `started` is written: the state, the passkeys and the old sessions. */
+async function resetComplete(payload: Payload, o: On, userId: string, started: number): Promise<boolean> {
+  try {
+    const { state } = await loadState(payload, userId)
+    if (isOnState(state) || !(time(state.resetAt) >= started)) return false
+    if (o.passkeyConfig && (await hasPasskeys(payload, userId))) return false
+    const user = await loadUser(payload, userId)
+    if (!user) return false
+    return !(user.sessions ?? []).some((s) => !(time(s.createdAt) >= time(state.resetAt)))
+  } catch {
+    return false
+  }
 }
 
 /**
- * The emailed link's button. `expired` for anything that isn't a live link (unknown, used, declined, past its time),
- * without saying which. `done` once two-step is reset: the app, recovery codes and passkeys are gone, every session is
- * ended and the account has a window to set up again. `failed` when the reset itself didn't go through; the link then
- * still works. Marks the link used in one conditional write, so two presses can't both reset.
+ * The emailed link's button. `expired` for anything that isn't a live link (unknown, used, declined, past its time, or
+ * an approver who may no longer approve), without saying which. `done` once two-step is reset: the app, recovery codes
+ * and passkeys are gone, every session is ended and the account has a window to set up again. `failed` when any part of
+ * the reset wasn't written; the link then still works, and using it again finishes the reset. Marks the link used in
+ * one conditional write, so two presses can't both reset. After a recovery by link alone, password resets are refused
+ * for `emailBlockHours`, or until the window to set up again closes if that is later.
  */
 export async function useRecovery(payload: Payload, args: { token: unknown; req?: PayloadRequest }): Promise<'done' | 'expired' | 'failed'> {
   const o = on(payload)
   if (typeof args.token !== 'string' || !TOKEN.test(args.token)) return 'expired'
   const linkHash = hashOf(payload, args.token)
   const started = Date.now()
-  const claimed = await cases.move(payload, o, [{ linkHash: { equals: linkHash } }, { status: { equals: 'approved' } }, { linkExpires: { greater_than: new Date(started).toISOString() } }], { status: 'used', usedAt: new Date(started).toISOString(), linkHash: null, liveKey: closed() })
+  const live = [{ linkHash: { equals: linkHash } }, { status: { equals: 'approved' } }, { linkExpires: { greater_than: new Date(started).toISOString() } }]
+  const found = (await payload.find({ collection: o.recoveries as never, where: { and: live } as never, limit: 1, depth: 0, pagination: false, overrideAccess: true })).docs[0] as unknown as Case | undefined
+  if (!found) return 'expired'
+  if (found.how !== 'link') {
+    // The approver is checked again: someone who lost the right to approve since then can't have their link used.
+    const approver = await accountOf(payload, o, found.approvedBy, args.req)
+    const account = await accountOf(payload, o, found.user, args.req)
+    if (!approver || !account || !(await mayApprove(payload, o, approver, account, args.req))) {
+      await cases.move(payload, o, [{ id: { equals: found.id } }, { status: { equals: 'approved' } }], { status: 'expired', linkHash: null, liveKey: closed() })
+      await note(payload, { type: 'recovery-refused', user: found.user, req: args.req, detail: { step: 'use', by: found.approvedBy ?? null, approverRefused: true } })
+      return 'expired'
+    }
+  }
+  const claimed = await cases.move(payload, o, [{ id: { equals: found.id } }, ...live], { status: 'used', usedAt: new Date(started).toISOString(), linkHash: null, liveKey: closed() })
   if (!claimed) return 'expired'
   const by = claimed.approvedBy ?? null
+  const byLink = claimed.how === 'link'
+  const blockUntil = byLink ? new Date(Math.max(started + o.emailBlockHours * HOUR, started + o.recovery.enrollHours * HOUR)).toISOString() : undefined
   try {
-    await resetFor(payload, claimed.user, { enrollHours: o.recovery.enrollHours, actor: by, req: args.req })
+    await resetFor(payload, claimed.user, { enrollHours: o.recovery.enrollHours, actor: by, req: args.req, ...(blockUntil ? { blockPasswordResetsUntil: blockUntil } : {}) })
   } catch (error) {
-    // `resetFor` can throw after the reset is written (the site's `onEvent` failed). Then it happened, and the link stays used.
-    const { state } = await loadState(payload, claimed.user).catch(() => ({ state: null }))
-    const happened = state !== null && !isOnState(state) && time(state.resetAt) >= started
-    if (!happened) {
-      payload.logger.error({ err: error, msg: 'mfa: a recovery link was used but the reset failed; the link works again' })
+    // `resetFor` can throw after every write landed (the site's `onEvent` failed). Then it happened, and the link stays
+    // used. Anything less, and the link works again so the reset can be finished.
+    if (!(await resetComplete(payload, o, claimed.user, started))) {
+      payload.logger.error({ err: error, msg: 'mfa: a recovery link was used but the reset didn’t finish; the link works again' })
       const back = await cases.move(payload, o, [{ id: { equals: claimed.id } }, { status: { equals: 'used' } }], { status: 'approved', usedAt: null, linkHash, liveKey: claimed.user })
       await note(payload, { type: 'recovery-refused', user: claimed.user, req: args.req, detail: { step: 'use', by, linkRestored: Boolean(back) } })
       return 'failed'
@@ -327,7 +406,7 @@ export async function useRecovery(payload: Payload, args: { token: unknown; req?
   const account = await accountOf(payload, o, claimed.user, args.req)
   let notified = false
   try {
-    await deliver(payload, o, { kind: 'completed', to: account?.email ?? null, account: { id: claimed.user, email: account?.email ?? null }, approver: by, req: args.req })
+    await deliver(payload, o, { kind: 'completed', to: account?.email ?? null, account: { id: claimed.user, email: account?.email ?? null }, approver: by, resetsBlockedUntil: blockUntil ?? null, req: args.req })
     notified = true
   } catch (error) {
     payload.logger.error({ err: error, msg: 'mfa: two-step was reset by a recovery link, but the holder couldn’t be told' })

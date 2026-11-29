@@ -137,7 +137,7 @@ async function withCode(payload: Payload, args: { userId: string | number; code:
 /** Turns two-step off. The site checks the password first; a current code (or recovery code) is needed too. */
 export async function turnOff(payload: Payload, args: { userId: string | number; code: unknown; req?: PayloadRequest }) {
   const { user, loaded, state } = await withCode(payload, args)
-  const cleared: MfaState = { secret: null, pending: null, enabledAt: null, lastStep: null, recovery: [], verifiedAt: null, sessions: {}, emailCode: null, emailCodeExpires: null, emailBlockedUntil: state.emailBlockedUntil ?? null, enrollUntil: null, resetAt: state.resetAt ?? null, turnedOffAt: new Date().toISOString() }
+  const cleared: MfaState = { secret: null, pending: null, enabledAt: null, lastStep: null, recovery: [], verifiedAt: null, sessions: {}, emailCode: null, emailCodeExpires: null, emailBlockedUntil: state.emailBlockedUntil ?? null, enrollUntil: null, resetAt: state.resetAt ?? null, turnedOffAt: new Date().toISOString(), passwordSetAt: state.passwordSetAt ?? null, passwordResetsBlockedUntil: state.passwordResetsBlockedUntil ?? null }
   if (!(await saveIfUnchanged(payload, user.id, loaded, cleared, args.req))) refuse('busy', 'Something changed at the same moment. Please try again.')
   await emit(payload, { type: 'turned-off', user: String(user.id), req: args.req })
 }
@@ -195,7 +195,8 @@ export async function afterPasswordSet(payload: Payload, args: { userId: string 
   for (let i = 0; i < 3; i++) {
     const loaded = await loadState(payload, args.userId, args.req)
     const state = loaded.state
-    const next = { ...state, emailCode: null, emailCodeExpires: null, emailBlockedUntil: new Date(Date.now() + o.emailBlockHours * HOUR).toISOString() }
+    const now = Date.now()
+    const next = { ...state, emailCode: null, emailCodeExpires: null, emailBlockedUntil: new Date(now + o.emailBlockHours * HOUR).toISOString(), passwordSetAt: new Date(now).toISOString() }
     if (await saveIfUnchanged(payload, args.userId, loaded, next, args.req)) {
       await emit(payload, { type: 'email-codes-blocked', user: String(args.userId), req: args.req, detail: { hours: o.emailBlockHours } })
       return
@@ -221,11 +222,12 @@ export async function statusFor(payload: Payload, userId: string | number, req?:
  * Opens an enrollment window (default 24 hours) so a required account can sign in to set up again, clears the
  * account's limiter tries, signs the account out everywhere (`endSessions`, default true: a stolen phone may
  * have a session open), and records a `reset` event with who did it (an id, never an address). A block on emailed
- * codes after a password reset is kept. Passkeys are removed too (`keepPasskeys: true` keeps them). Server-only: the site checks the maintainer and confirms who they're
+ * codes after a password reset is kept. `blockPasswordResetsUntil` (an ISO time) refuses password resets until then, in the
+ * same write; recovery by emailed link alone sets it. Passkeys are removed too (`keepPasskeys: true` keeps them). Server-only: the site checks the maintainer and confirms who they're
  * resetting. The window lets whoever knows the password set up a phone, so keep it short, and reset the
  * password too if it may be known.
  */
-export async function resetFor(payload: Payload, userId: string | number, args: { enrollHours?: number; actor?: string | number | null; endSessions?: boolean; keepPasskeys?: boolean; req?: PayloadRequest } = {}) {
+export async function resetFor(payload: Payload, userId: string | number, args: { enrollHours?: number; actor?: string | number | null; endSessions?: boolean; keepPasskeys?: boolean; blockPasswordResetsUntil?: string; req?: PayloadRequest } = {}) {
   const hours = args.enrollHours ?? 24
   if (!(hours > 0 && hours <= 24 * 14)) throw new Error('mfa: enrollHours must be more than 0 and at most 336 (14 days).')
   const user = await loadUser(payload, userId, args.req)
@@ -246,6 +248,10 @@ export async function resetFor(payload: Payload, userId: string | number, args: 
       enrollUntil: new Date(Date.now() + hours * HOUR).toISOString(),
       // Sessions made before this moment stop working, unless the maintainer chose to keep them.
       resetAt: args.endSessions === false ? (loaded.state.resetAt ?? null) : new Date().toISOString(),
+      turnedOffAt: loaded.state.turnedOffAt ?? null,
+      passwordSetAt: loaded.state.passwordSetAt ?? null,
+      // Written with the reset itself, so there is no moment between them when a password reset could get through.
+      passwordResetsBlockedUntil: args.blockPasswordResetsUntil ?? loaded.state.passwordResetsBlockedUntil ?? null,
     }
     if (await saveIfUnchanged(payload, user!.id, loaded, cleared, args.req)) {
       await clearAccountTries(payload, user!.id, args.req)

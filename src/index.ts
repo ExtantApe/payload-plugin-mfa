@@ -3,7 +3,7 @@ export { afterPasswordSet, allowEnrollment, confirm, isOnFor, newRecoveryCodesFo
 export { REMEMBER_COOKIE, MFA_CODE, MFA_REMEMBER, MFA_TRUSTED } from './core.js'
 export { codeFor } from './crypto.js'
 export type { Limiter, LimitKind, MfaEvent, MfaOptions, MfaState, MfaUser, PasskeyOptions, RecoveryMessage, RecoveryOptions } from './types.js'
-export { afterPasswordReset, approveRecovery, declineRecovery, listRecoveries, requestRecovery, useRecovery } from './recovery.js'
+export { afterPasswordReset, approveRecovery, declineRecovery, listRecoveries, passwordResetAllowed, requestRecovery, useRecovery } from './recovery.js'
 export type { RecoverySummary } from './recovery.js'
 export { beginPasskey, finishPasskey, hasPasskeys, listPasskeys, passkeyProofOptions, passkeySignIn, passkeySignInOptions, removePasskey, renamePasskey } from './passkeys.js'
 export type { PasskeySignInResult, PasskeySummary, Proof } from './passkeys.js'

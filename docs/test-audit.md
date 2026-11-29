@@ -2,15 +2,17 @@
 
 ## 2026-11-29: recovery
 
-Promises from the README's Recovery section and the changelog, each mapped to `test/recovery.test.ts` (30 tests, 128 in the suite), on the same real Payload 3.92 and in-memory MongoDB. Nothing is mocked. The site's `send` and `onEvent` in the test config can be switched to throw.
+Promises from the README's Recovery section and the changelog, each mapped to `test/recovery.test.ts` (39 tests, 137 in the suite), on the same real Payload 3.92 and in-memory MongoDB. Nothing is mocked. The site's `send` and `onEvent` in the test config can be switched to throw.
 
 | Promise | Test |
 | --- | --- |
-| Off unless configured; refuses to start without `link`, with odd hours, a zero limit or a clashing collection | `setup > adds its collection only…` |
+| Off unless configured; refuses to start without `link`, with odd hours, a zero limit, a non-function `after`, a non-boolean `approverNeedsTwoStep` or a clashing collection | `setup > adds its collection only…` |
 | The same answer for an unknown address, an account without two-step and one with it | `asking… > answers the same…` |
 | The holder is told someone asked; nothing changes yet | `asking… > tells the holder…` |
 | One recovery per account at a time; 3 requests per window | `asking… > keeps one recovery…` |
-| Nothing is opened when the holder can't be told or the request can't be logged | `asking… > opens nothing…` |
+| Nothing is opened, and no event left, when the holder can't be told; nothing open and the sent link dead when the request can't be logged | `asking… > opens nothing and logs nothing…` |
+| The answer comes before any lookup, the same for a known and an unknown address; the default `after` starts the work without waiting | `asking… > answers before it looks anything up…` |
+| Requests counted per account and address together, so another address can't use up the holder's | `asking… > counts requests per account and address…` |
 | The whole flow; sessions end; the record says who, whose, when and how | `approval… > runs end to end…` |
 | One refusal for nobody signed in, the person themselves, the wrong role, another location, an unknown recovery | `approval… > refuses the same way…` |
 | Exact `true` only; a throwing rule refuses; no rule refuses everyone | `approval… > takes only an exact true…`, `approval… > refuses everyone when the site gives no rule` |
@@ -18,33 +20,41 @@ Promises from the README's Recovery section and the changelog, each mapped to `t
 | The site's rules never see a password hash, salt or sessions | `approval… > gives the site's rules…` |
 | Two approvals at once: one wins, one link | `approval… > lets one of two approvals…` |
 | No approval after its time; a new request opens a fresh one | `approval… > won't approve once…` |
-| Nothing approved when the link can't be sent, the approval can't be logged, or there's no email adapter | `approval… > approves nothing…` |
-| Declining ends an open or approved recovery and its link | `approval… > declines…` |
+| Nothing approved when the link can't be sent, the approval can't be logged (the sent link then doesn't work), or there's no email adapter | `approval… > approves nothing…` |
+| Declining ends an open or approved recovery and its link, and tells the holder (or records that it couldn't) | `approval… > declines…` |
+| An approver without a second step is refused unless `approverNeedsTwoStep` is false | `approval… > refuses an approver who has no second step…` |
+| The approver is checked again at use: moved location, or lost their second step | `approval… > checks the approver again…` |
 | An account someone else looks after is approved only by the person the site names | `an account someone else looks after > …` |
 | The link works once; one of two presses wins | `the emailed link > works once`, `… > lets one of two presses…` |
 | The link expires; anything else answers `expired`; only the hash is stored; no token or address in events | `the emailed link > stops working…`, `… > answers expired…` |
 | A failed reset leaves the link working; a log failure after the reset leaves it used | `the emailed link > still works after…` |
+| `failed` and a working link when a part of the reset wasn't written; the next press finishes it | `the emailed link > says failed and keeps the link working…` |
 | The reset stands when the holder can't be told, and the record says so | `the emailed link > resets even when…` |
 | Mailbox-only recovery on an exact `false`; anything else needs an approver | `recovery by the mailbox alone > sends the link straight…`, `… > needs an approver…` |
 | No mailbox-only recovery right after a password reset; no working link when mail fails | `… > sends nothing right after…`, `… > leaves no working link…` |
+| Password resets refused after a recovery by link alone, through Payload's `resetPassword` and `passwordResetAllowed`, and allowed once the time passes; not after an approved one | `… > refuses a password reset after…`, `… > leaves password resets alone…` |
+| No mailbox-only link once a password was set through the mailbox, until the second step is given again | `… > needs an approver once a password was set…` |
 | A password reset ends other sessions, keeps its own, tells the holder, records it; reset links work once and expire | `after a password reset > ends the other sessions…`, `… > refuses a reset link past its time` |
 | `afterPasswordReset` for a site's own form | `after a password reset > for a site's own reset form…` |
-| The collection is closed to every API read and write | `closed to the API > …` |
+| The collection is closed to every API read and write, and out of GraphQL | `closed to the API > …` |
 
 ### Mutation check
 
 Each guard was removed in `src/recovery.ts` by a script that restores the file afterwards, and `test/recovery.test.ts` run. 19 of 21 were caught: the own-account check, exact `true`, a throwing `canApprove`, exact `false`, a throwing `needsApproval`, link expiry, clearing the link's hash on use, approval needing an open recovery, the approve-by time, putting an approval back when it isn't sent, the missing-adapter refusal, the block after a password reset, the request limit, undoing a request nobody was told about, a decline ending the link, ending other sessions, stripping accounts before the rules see them, hiding the approver's own recovery from the list, and the reset-then-log-failure check. Not caught, each behind a second guard that is tested: the status check when the link is used (the used link's hash is already cleared), and the look for a recovery already waiting (the unique index on the live key refuses a second one).
 
+Added in review (2026-11-29), each removed in turn by a script that restores the file, and caught: the reset block written with a link-only recovery, the `resetPassword` hook, the password-set check, answering before the work, the per-account-and-address key, the approver's own second step, the recheck at use, the whole-reset check, sending before logging at request and at approval, the decline notice, and `graphQL: false`.
+
 ### Gaps skipped, and why
 
 - **The default English messages through `payload.sendEmail`.** Framework plumbing; every test uses `send`. The refusal with no adapter is tested.
-- **Timing.** A request for a known address does more work than one for an unknown address. The answer is the same; the time isn't measured.
+- **Timing in milliseconds.** The test shows the answer comes before any lookup, which is what makes the time the same. A wall-clock comparison would be noisy and add nothing.
+- **Next's `after` on a real host.** The site's hook is a plain function; the test passes its own.
 - **Payload's forgot-password endpoint over HTTP.** Payload's own code. The tests show the reset link works once and expires.
 - **`recovery-address` limits.** The same code path as the per-address limits already tested for codes.
 
 ### For the lead
 
-- A recovery by the mailbox alone, followed straight away by a password reset through the same mailbox, isn't refused. The README says so.
+- Recovery has been run only on MongoDB, and one recovery per account rests on the unique index on `liveKey`. The README says so.
 - The holder has no way to cancel a recovery they didn't ask for, other than telling staff.
 
 ## 2026-11-26: the built-in limiter's race, found by the 0.2.0 release run

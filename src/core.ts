@@ -40,7 +40,7 @@ export const keysOf = (payload: Payload): Keys => {
  */
 export type Loaded = { docId: string | number | null; state: MfaState }
 
-export const STATE_FIELDS = ['secret', 'pending', 'enabledAt', 'lastStep', 'recovery', 'verifiedAt', 'sessions', 'emailCode', 'emailCodeExpires', 'emailBlockedUntil', 'enrollUntil', 'resetAt', 'turnedOffAt', 'version'] as const
+export const STATE_FIELDS = ['secret', 'pending', 'enabledAt', 'lastStep', 'recovery', 'verifiedAt', 'sessions', 'emailCode', 'emailCodeExpires', 'emailBlockedUntil', 'enrollUntil', 'resetAt', 'turnedOffAt', 'passwordSetAt', 'passwordResetsBlockedUntil', 'version'] as const
 
 export async function loadState(payload: Payload, userId: string | number, req?: PayloadRequest): Promise<Loaded> {
   const o = optionsOf(payload)
@@ -149,6 +149,15 @@ export async function allowed(payload: Payload, kind: 'code' | 'emailCode' | 'pa
   const o = optionsOf(payload)
   const check = async (k: LimitKind, key: string) => (o.limit ? (await o.limit({ kind: k, key, req })) === true : builtIn(payload, k, key))
   try {
+    if (kind === 'recovery') {
+      // Counted per account and address together, so asking from one address can't use up the holder's own tries
+      // from another. Callers with no known address share the account's one bucket.
+      const address = req && o.clientAddress ? o.clientAddress(req) : null
+      if (userId === null) return false
+      if (!(await check('recovery', address ? `account:${String(userId)}|address:${address}` : `account:${String(userId)}`))) return false
+      if (address && !(await check('recovery-address', `address:${address}`))) return false
+      return true
+    }
     if (userId !== null && !(await check(kind, `account:${String(userId)}`))) return false
     // A sign-in that already counted its address (the first check) counts only the account here: one try per sign-in.
     if (opts.addressAlreadyCounted) return true
@@ -268,6 +277,16 @@ export function sessionBeforeReset(state: MfaState, user: MfaUser): boolean {
   const session = (user.sessions ?? []).find((s) => s.id === sid)
   const made = session?.createdAt ? new Date(session.createdAt).getTime() : NaN
   return !Number.isFinite(made) || made < new Date(state.resetAt).getTime()
+}
+
+/** Password resets refused for a while after a recovery by emailed link alone. */
+export const resetsBlocked = (s: MfaState, now = Date.now()) => Boolean(s.passwordResetsBlockedUntil && new Date(s.passwordResetsBlockedUntil).getTime() > now)
+
+/** A password set through the mailbox since the account last gave its second step (or set it up). */
+export function passwordSetSinceSecondStep(s: MfaState): boolean {
+  if (!s.passwordSetAt) return false
+  const proved = Math.max(s.verifiedAt ? new Date(s.verifiedAt).getTime() : 0, s.enabledAt ? new Date(s.enabledAt).getTime() : 0)
+  return !(proved > new Date(s.passwordSetAt).getTime())
 }
 
 export const inEnrollWindow = (s: MfaState, now = Date.now()) => Boolean(s.enrollUntil && new Date(s.enrollUntil).getTime() > now)

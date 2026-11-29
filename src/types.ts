@@ -25,6 +25,10 @@ export type MfaState = {
   resetAt?: string | null
   /** When the account turned two-step off itself. Marks a secret-less record as a deliberate clear. */
   turnedOffAt?: string | null
+  /** When a password was last set through the mailbox (a reset or an invitation link). */
+  passwordSetAt?: string | null
+  /** After a recovery by emailed link alone: password resets are refused until then. */
+  passwordResetsBlockedUntil?: string | null
   /** Bumped on every write, so two requests racing with the same code can't both win. */
   version?: number | null
 }
@@ -54,6 +58,7 @@ export type MfaEvent = {
     | 'recovery-refused'
     | 'recovery-completed'
     | 'password-reset'
+    | 'password-reset-refused'
   /** The account's id, or an empty string when a refused passkey sign-in never named one. */
   user: string
   req?: PayloadRequest
@@ -82,13 +87,15 @@ export type PasskeyOptions = {
 /** A message the plugin sends about a recovery. `link` is set for the `link` kind only. Never a code or a secret. */
 export type RecoveryMessage = {
   payload: Payload
-  /** `link`: the single-use link. `requested`: someone asked, and an approver has to agree. `completed`: two-step was reset. `password-reset`: the password changed. */
-  kind: 'link' | 'requested' | 'completed' | 'password-reset'
+  /** `link`: the single-use link. `requested`: someone asked, and an approver has to agree. `declined`: an approver turned the request down. `completed`: two-step was reset. `password-reset`: the password changed. */
+  kind: 'link' | 'requested' | 'declined' | 'completed' | 'password-reset'
   /** The account's own address, or null when it has none. */
   to: string | null
   account: { id: string | number; email?: string | null }
   /** The approver's id, once there is one. */
   approver?: string | null
+  /** For `completed` after a recovery by emailed link alone: password resets are refused until then. */
+  resetsBlockedUntil?: string | null
   link?: string
   /** How long the link works, or how long an approver has, in hours. */
   hours?: number
@@ -106,9 +113,18 @@ export type RecoveryOptions = {
   needsApproval?: (args: { account: MfaUser; req?: PayloadRequest }) => boolean | Promise<boolean>
   /**
    * Whether `approver` may approve or decline the recovery of `account`. Only exactly `true` allows it; anything else,
-   * or throwing, refuses. The plugin itself always refuses an approver who is the account. Default: nobody.
+   * or throwing, refuses. The plugin itself always refuses an approver who is the account. Checked again when the link
+   * is used. Default: nobody.
    */
   canApprove?: (args: { approver: MfaUser; account: MfaUser; req?: PayloadRequest }) => boolean | Promise<boolean>
+  /** Refuse an approver who has no second step of their own (no authenticator app and no passkey). Default true. */
+  approverNeedsTwoStep?: boolean
+  /**
+   * Runs a request's work after `requestRecovery` has answered, so the answer takes the same time for any address.
+   * Default: started without waiting. On a host that stops work once the response is sent, pass its own hook, such as
+   * Next's `after`.
+   */
+  after?: (work: () => Promise<void>) => void
   /** Sends every recovery message. Default: `payload.sendEmail` with plain English text, to the account's own address. */
   send?: (message: RecoveryMessage) => Promise<unknown>
   /** How long an approver has, in hours. Default 72. */
@@ -173,5 +189,5 @@ export type Resolved = Required<Pick<MfaOptions, 'users' | 'issuer' | 'rememberH
     challenges: string
     passkeyConfig: (Required<PasskeyOptions>) | null
     recoveries: string
-    recovery: (RecoveryOptions & { approveWithinHours: number; linkHours: number; enrollHours: number }) | null
+    recovery: (RecoveryOptions & { approveWithinHours: number; linkHours: number; enrollHours: number; approverNeedsTwoStep: boolean }) | null
   }

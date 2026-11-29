@@ -1,4 +1,4 @@
-import { AuthenticationError, Forbidden, generatePayloadCookie, type AuthStrategy, type CollectionAfterOperationHook, type CollectionBeforeLoginHook, type CollectionBeforeOperationHook, type CollectionConfig, type Config, type Endpoint, type Payload, type Plugin } from 'payload'
+import { APIError, AuthenticationError, Forbidden, generatePayloadCookie, type AuthStrategy, type CollectionAfterOperationHook, type CollectionBeforeLoginHook, type CollectionBeforeOperationHook, type CollectionConfig, type Config, type Endpoint, type Payload, type PayloadRequest, type Plugin } from 'payload'
 
 import { afterPasswordSet, rememberValue } from './api.js'
 import { afterPasswordReset } from './recovery.js'
@@ -17,6 +17,7 @@ import {
   rawUsers,
   REMEMBER_COOKIE,
   rememberedSince,
+  resetsBlocked,
   saveIfUnchanged,
   sessionBeforeReset,
   sessionVerifiedAt,
@@ -62,6 +63,8 @@ function stateCollection(o: Resolved): CollectionConfig {
       { name: 'enrollUntil', type: 'date' },
       { name: 'resetAt', type: 'date' },
       { name: 'turnedOffAt', type: 'date' },
+      { name: 'passwordSetAt', type: 'date' },
+      { name: 'passwordResetsBlockedUntil', type: 'date' },
       { name: 'version', type: 'number', index: true },
     ],
   }
@@ -108,6 +111,7 @@ function recoveryCollection(o: Resolved): CollectionConfig {
   return {
     slug: o.recoveries,
     admin: { hidden: true },
+    graphQL: false,
     access: { read: never, create: never, update: never, delete: never },
     fields: [
       { name: 'user', type: 'text', required: true, index: true },
@@ -189,7 +193,8 @@ const beforeLogin: CollectionBeforeLoginHook = async ({ req, user: u }) => {
 }
 
 /** A session can't outlive the remembered window, and an account that must have two-step but doesn't can't refresh. */
-const beforeOperation: CollectionBeforeOperationHook = async ({ operation, req }) => {
+const beforeOperation: CollectionBeforeOperationHook = async ({ args, operation, req }) => {
+  if (operation === 'resetPassword') return refuseBlockedReset(req, args)
   if (operation !== 'refresh' || !req.user) return
   const payload = req.payload
   const o = optionsOf(payload)
@@ -204,6 +209,25 @@ const beforeOperation: CollectionBeforeOperationHook = async ({ operation, req }
     return
   }
   if (!fresh) throw new Forbidden(req.t)
+}
+
+/**
+ * After a recovery by emailed link alone, a password reset waits until `passwordResetsBlockedUntil`, so the mailbox
+ * isn't the only thing asked for twice in a row. Refused with Payload's own expired-link answer.
+ */
+async function refuseBlockedReset(req: PayloadRequest, args: unknown) {
+  const payload = req.payload
+  const o = optionsOf(payload)
+  if (!o.recovery) return
+  const token = (args as { data?: { token?: unknown } } | undefined)?.data?.token
+  if (typeof token !== 'string' || !token) return
+  const user = (await payload.db.findOne({ collection: o.users, where: { resetPasswordToken: { equals: token } } as never, req })) as { id?: string | number } | null
+  if (!user?.id) return
+  const { state } = await loadState(payload, user.id, req)
+  if (resetsBlocked(state)) {
+    await emit(payload, { type: 'password-reset-refused', user: String(user.id), req, detail: { until: state.passwordResetsBlockedUntil ?? null } }).catch((err: unknown) => payload.logger.error({ err, msg: 'mfa: the password-reset-refused event wasn’t recorded' }))
+    throw new APIError('Token is either invalid or has expired.', 403)
+  }
 }
 
 /** The session id inside a token Payload has just signed. Read, never trusted: it only picks which of the account's own sessions stays. */
@@ -417,7 +441,7 @@ export const mfa =
       keyDerivation: { salt: options.keyDerivation?.salt ?? 'payload-plugin-mfa', info: options.keyDerivation?.info ?? 'two-step-secret' },
       limits: { code: options.limits?.code ?? 5, emailCode: options.limits?.emailCode ?? 3, passkey: options.limits?.passkey ?? 10, recovery: options.limits?.recovery ?? 3, windowMinutes: options.limits?.windowMinutes ?? 15 },
       recoveries: 'mfa-recoveries',
-      recovery: options.recovery ? { ...options.recovery, approveWithinHours: options.recovery.approveWithinHours ?? 72, linkHours: options.recovery.linkHours ?? 24, enrollHours: options.recovery.enrollHours ?? 24 } : null,
+      recovery: options.recovery ? { ...options.recovery, approveWithinHours: options.recovery.approveWithinHours ?? 72, linkHours: options.recovery.linkHours ?? 24, enrollHours: options.recovery.enrollHours ?? 24, approverNeedsTwoStep: options.recovery.approverNeedsTwoStep ?? true } : null,
       passkeyStore: 'mfa-passkeys',
       challenges: 'mfa-challenges',
       passkeyConfig: options.passkeys
@@ -454,7 +478,8 @@ export const mfa =
     if (o.recovery) {
       const r = o.recovery
       if (typeof r.link !== 'function') throw new Error('mfa: recovery needs `link`, a function that turns a token into the address of your recovery page.')
-      for (const name of ['needsApproval', 'canApprove', 'send'] as const) if (r[name] !== undefined && typeof r[name] !== 'function') throw new Error(`mfa: recovery \`${name}\` must be a function.`)
+      if (typeof r.approverNeedsTwoStep !== 'boolean') throw new Error('mfa: recovery `approverNeedsTwoStep` must be true or false.')
+      for (const name of ['needsApproval', 'canApprove', 'send', 'after'] as const) if (r[name] !== undefined && typeof r[name] !== 'function') throw new Error(`mfa: recovery \`${name}\` must be a function.`)
       for (const name of ['approveWithinHours', 'linkHours', 'enrollHours'] as const) if (!(typeof r[name] === 'number' && r[name] > 0 && r[name] <= 24 * 14)) throw new Error(`mfa: recovery \`${name}\` must be more than 0 and at most 336 (14 days).`)
       if ((config.collections ?? []).some((c) => c.slug === o.recoveries)) throw new Error(`mfa: a collection "${o.recoveries}" already exists.`)
     }

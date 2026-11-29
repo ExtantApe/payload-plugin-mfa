@@ -3,7 +3,7 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import { buildConfig, getPayload, type Payload } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
-import { afterPasswordReset, approveRecovery, codeFor, confirm, declineRecovery, isOnFor, listRecoveries, mfa, requestRecovery, signIn, start, statusFor, useRecovery, type MfaEvent, type RecoveryMessage } from '../src/index.js'
+import { afterPasswordReset, approveRecovery, codeFor, confirm, declineRecovery, isOnFor, listRecoveries, mfa, passwordResetAllowed, requestRecovery, resetFor, signIn, start, statusFor, useRecovery, type MfaEvent, type RecoveryMessage } from '../src/index.js'
 import { optionsOf } from '../src/core.js'
 
 /**
@@ -21,6 +21,13 @@ const hookSaw: Record<string, unknown>[] = []
 let mailOff = false
 let logOff: MfaEvent['type'] | null = null
 let n = 0
+/** Work `requestRecovery` handed to `after`. Held, not run, while `hold` is set. */
+let pending: Promise<void>[] = []
+let held: (() => Promise<void>)[] = []
+let hold = false
+const flush = async () => {
+  while (pending.length) await Promise.all(pending.splice(0))
+}
 
 const make = async (role = 'member', extra: Partial<U> = {}) =>
   (await payload.create({ collection: 'users', data: { email: `${role}-${++n}@example.com`, password: PW, role, site: 'north', ...extra } as never })) as unknown as U
@@ -43,7 +50,13 @@ const reasonOf = async (p: Promise<unknown>) => {
     return (error as { reason?: string }).reason ?? (error as Error).message
   }
 }
-const ask = (u: { email: string }) => requestRecovery(payload, { email: u.email })
+const ask = async (u: { email: string }, address?: string) => {
+  const out = await requestRecovery(payload, { email: u.email, ...(address ? { req: { context: { testAddress: address } } as never } : {}) })
+  await flush()
+  return out
+}
+const stateOf = async (u: U) => (await payload.find({ collection: 'mfa-state' as never, where: { user: { equals: u.id } }, limit: 1, overrideAccess: true })).docs[0] as unknown as Record<string, any>
+const setState = (u: U, data: Record<string, unknown>) => payload.db.updateOne({ collection: 'mfa-state', where: { user: { equals: u.id } } as never, data })
 const caseOf = async (u: U) => (await payload.find({ collection: 'mfa-recoveries' as never, where: { user: { equals: u.id } }, sort: '-createdAt', limit: 1, overrideAccess: true })).docs[0] as unknown as Record<string, any> | undefined
 const casesOf = async (u: U) => (await payload.count({ collection: 'mfa-recoveries' as never, where: { user: { equals: u.id } }, overrideAccess: true })).totalDocs
 const mailFor = (u: U, kind: RecoveryMessage['kind']) => mail.filter((m) => m.to === u.email && m.kind === kind)
@@ -55,7 +68,7 @@ const backdate = (u: U, data: Record<string, unknown>) => payload.db.updateOne({
 /** A staff recovery asked for and approved by another admin at the same location. */
 const approved = async (role = 'staff') => {
   const u = await locked(role)
-  const admin = await make('admin')
+  const admin = await locked('admin')
   await ask(u)
   await approveRecovery(payload, { id: (await caseOf(u))!.id, approver: admin.id })
   return { u, admin, token: tokenFor(u) }
@@ -73,12 +86,17 @@ beforeAll(async () => {
       mfa({
         requiredFor: ({ user }) => ['staff', 'admin'].includes((user as unknown as U).role),
         issuer: 'Test site',
+        clientAddress: (req) => ((req.context as { testAddress?: string } | undefined)?.testAddress ?? null),
         onEvent: (e) => {
           if (logOff === e.type) throw new Error('the log is down')
           events.push({ ...e, req: undefined })
         },
         recovery: {
           link: (token) => `https://example.com/recover/${token}`,
+          after: (work) => {
+            if (hold) held.push(work)
+            else pending.push(work())
+          },
           needsApproval: ({ account }) => {
             hookSaw.push(account)
             const role = (account as unknown as U).role
@@ -114,6 +132,7 @@ afterAll(async () => {
 beforeEach(() => {
   mailOff = false
   logOff = null
+  hold = false
 })
 
 describe('setup', () => {
@@ -128,6 +147,8 @@ describe('setup', () => {
     expect(build({ link: () => '', canApprove: true })).toThrow(/canApprove/)
     for (const key of ['approveWithinHours', 'linkHours', 'enrollHours']) for (const bad of [0, -1, 337, Number.NaN, '5']) expect(build({ link: () => '', [key]: bad }), `${key}=${String(bad)}`).toThrow(new RegExp(key))
     expect(() => mfa({ limits: { recovery: 0 } })(base as never)).toThrow(/recovery/)
+    expect(build({ link: () => '', after: 'later' })).toThrow(/after/)
+    expect(build({ link: () => '', approverNeedsTwoStep: 'yes' })).toThrow(/approverNeedsTwoStep/)
     expect(build({ link: () => '' }, { collections: [...base.collections, { slug: 'mfa-recoveries', fields: [] }] })).toThrow(/already exists/)
   })
 })
@@ -143,9 +164,11 @@ describe('asking for a recovery', () => {
     expect(await requestRecovery(payload, { email: '' })).toBeUndefined()
     expect(await requestRecovery(payload, { email: { $ne: '' } })).toBeUndefined()
     expect(await ask(plain)).toBeUndefined()
+    await flush()
     expect(mail.length).toBe(before)
     expect(await total()).toBe(cases)
     expect(await requestRecovery(payload, { email: `  ${u.email.toUpperCase()} ` })).toBeUndefined()
+    await flush()
     expect(await casesOf(u)).toBe(1)
     expect((await caseOf(u))!.status).toBe('open')
   })
@@ -161,7 +184,7 @@ describe('asking for a recovery', () => {
 
   it('keeps one recovery per account at a time, and takes three requests per account per window', async () => {
     const u = await locked()
-    const admin = await make('admin')
+    const admin = await locked('admin')
     await ask(u)
     await ask(u) // already waiting: nothing new
     expect(await casesOf(u)).toBe(1)
@@ -174,25 +197,77 @@ describe('asking for a recovery', () => {
     expect(await casesOf(u)).toBe(2)
   })
 
-  it('opens nothing when the holder can’t be told, or when the request can’t be logged', async () => {
+  it('opens nothing and logs nothing when the holder can’t be told, and opens nothing when the request can’t be logged', async () => {
     const u = await locked()
     mailOff = true
     expect(await ask(u)).toBeUndefined()
     expect((await caseOf(u))!.status).toBe('expired')
-    expect(await listRecoveries(payload, { approver: (await make('admin')).id })).not.toContainEqual(expect.objectContaining({ account: u.id }))
+    expect(eventsFor(u, 'recovery-requested')).toHaveLength(0)
+    expect(await listRecoveries(payload, { approver: (await locked('admin')).id })).not.toContainEqual(expect.objectContaining({ account: u.id }))
     mailOff = false
     logOff = 'recovery-requested'
     const v = await locked()
     expect(await ask(v)).toBeUndefined()
     expect((await caseOf(v))!.status).toBe('expired')
-    expect(mailFor(v, 'requested')).toHaveLength(0)
+    // A member's link went out before the log failed, and it doesn't work.
+    const w = await locked('member')
+    await ask(w)
+    expect((await caseOf(w))!).toMatchObject({ status: 'expired', linkHash: null })
+    expect(await useRecovery(payload, { token: tokenFor(w) })).toBe('expired')
+    expect(await isOnFor(payload, w.id)).toBe(true)
+  })
+
+  it('answers before it looks anything up, so a known and an unknown address take the same time', async () => {
+    const u = await locked()
+    const before = mail.length
+    hold = true
+    expect(await requestRecovery(payload, { email: u.email })).toBeUndefined()
+    expect(await requestRecovery(payload, { email: 'nobody-here@example.com' })).toBeUndefined()
+    // Both answered with nothing done yet, and each left the same one piece of work.
+    expect(held).toHaveLength(2)
+    expect(await casesOf(u)).toBe(0)
+    expect(mail.length).toBe(before)
+    hold = false
+    await Promise.all(held.splice(0).map((work) => work()))
+    expect(await casesOf(u)).toBe(1)
+    expect(mailFor(u, 'requested')).toHaveLength(1)
+    // With no `after` of the site's own, the work starts without being waited for.
+    const v = await locked()
+    const r = optionsOf(payload).recovery!
+    const after = r.after
+    r.after = undefined
+    try {
+      await requestRecovery(payload, { email: v.email })
+      expect(await casesOf(v)).toBe(0)
+      for (let i = 0; i < 100 && mailFor(v, 'requested').length === 0; i++) await new Promise((done) => setTimeout(done, 20))
+    } finally {
+      r.after = after
+    }
+    expect(await casesOf(v)).toBe(1)
+  })
+
+  it('counts requests per account and address together, so another address can’t use up the holder’s', async () => {
+    const u = await locked()
+    const admin = await locked('admin')
+    const end = async () => declineRecovery(payload, { id: (await caseOf(u))!.id, approver: admin.id })
+    await ask(u, '198.51.100.9')
+    await end()
+    await ask(u, '198.51.100.9')
+    await end()
+    await ask(u, '198.51.100.9')
+    await end()
+    await ask(u, '198.51.100.9') // the fourth from that address is over the limit
+    expect(await casesOf(u)).toBe(3)
+    await ask(u, '203.0.113.20') // the holder's own address still gets through
+    expect(await casesOf(u)).toBe(4)
+    expect((await caseOf(u))!.status).toBe('open')
   })
 })
 
 describe('approval by a second person', () => {
   it('runs end to end: asked, approved by another admin, link used, two-step reset, every session ended, holder told, all of it logged', async () => {
     const u = await locked()
-    const admin = await make('admin')
+    const admin = await locked('admin')
     const session = await signIn(payload, { email: u.email, password: PW, code: codeFor(u.key, Date.now() + 30_000) })
     expect((await whoIs(session.token!))?.id).toBe(u.id)
     await ask(u)
@@ -225,7 +300,7 @@ describe('approval by a second person', () => {
   it('refuses the same way: nobody signed in, the person themselves, the wrong role, another location, an unknown recovery', async () => {
     const u = await locked('admin') // an admin who lost their own second step
     const member = await make('member')
-    const elsewhere = await make('admin', { site: 'south' })
+    const elsewhere = await locked('admin', { site: 'south' })
     await ask(u)
     const id = (await caseOf(u))!.id
     const before = mail.length
@@ -233,7 +308,7 @@ describe('approval by a second person', () => {
       expect(await reasonOf(approveRecovery(payload, { id, approver })), `approve as ${JSON.stringify(approver)}`).toBe('notAllowed')
       expect(await reasonOf(declineRecovery(payload, { id, approver })), `decline as ${JSON.stringify(approver)}`).toBe('notAllowed')
     }
-    const ok = await make('admin')
+    const ok = await locked('admin')
     for (const bad of [undefined, null, 'not-an-id', '000000000000000000000000', { $ne: null }]) expect(await reasonOf(approveRecovery(payload, { id: bad, approver: ok.id }))).toBe('notAllowed')
     expect((await caseOf(u))!.status).toBe('open')
     expect(mail.length).toBe(before)
@@ -248,17 +323,17 @@ describe('approval by a second person', () => {
     const u = await locked()
     await ask(u)
     const id = (await caseOf(u))!.id
-    expect(await reasonOf(approveRecovery(payload, { id, approver: (await make('truthy')).id }))).toBe('notAllowed')
-    expect(await reasonOf(approveRecovery(payload, { id, approver: (await make('thrower')).id }))).toBe('notAllowed')
-    expect(await listRecoveries(payload, { approver: (await make('truthy')).id })).toEqual([])
-    expect(await listRecoveries(payload, { approver: (await make('thrower')).id })).toEqual([])
+    expect(await reasonOf(approveRecovery(payload, { id, approver: (await locked('truthy')).id }))).toBe('notAllowed')
+    expect(await reasonOf(approveRecovery(payload, { id, approver: (await locked('thrower')).id }))).toBe('notAllowed')
+    expect(await listRecoveries(payload, { approver: (await locked('truthy')).id })).toEqual([])
+    expect(await listRecoveries(payload, { approver: (await locked('thrower')).id })).toEqual([])
     expect((await caseOf(u))!.status).toBe('open')
     expect(mailFor(u, 'link')).toHaveLength(0)
   })
 
   it('refuses everyone when the site gives no rule', async () => {
     const u = await locked()
-    const admin = await make('admin')
+    const admin = await locked('admin')
     await ask(u)
     const r = optionsOf(payload).recovery!
     const rule = r.canApprove
@@ -276,12 +351,12 @@ describe('approval by a second person', () => {
     const south = await locked('staff', { site: 'south' })
     await ask(u)
     await ask(south)
-    const peer = await make('admin')
+    const peer = await locked('admin')
     const accounts = async (approver: unknown) => (await listRecoveries(payload, { approver })).map((c) => c.account)
     expect(await accounts(peer.id)).toContain(u.id)
     expect(await accounts(peer.id)).not.toContain(south.id)
     expect(await accounts(u.id)).not.toContain(u.id)
-    expect(await accounts((await make('admin', { site: 'south' })).id)).toContain(south.id)
+    expect(await accounts((await locked('admin', { site: 'south' })).id)).toContain(south.id)
     expect(await accounts((await make('member')).id)).toEqual([])
     expect(await accounts(undefined)).toEqual([])
     expect(await accounts('000000000000000000000000')).toEqual([])
@@ -290,14 +365,14 @@ describe('approval by a second person', () => {
   it('gives the site’s rules the accounts without a password hash, salt or sessions', async () => {
     const { u } = await approved()
     await signIn(payload, { email: u.email, password: PW, code: codeFor(u.key, Date.now() + 30_000) })
-    await listRecoveries(payload, { approver: (await make('admin')).id })
+    await listRecoveries(payload, { approver: (await locked('admin')).id })
     expect(hookSaw.length).toBeGreaterThan(0)
     for (const seen of hookSaw) for (const key of ['hash', 'salt', 'sessions', 'password', 'resetPasswordToken']) expect(seen).not.toHaveProperty(key)
   })
 
   it('lets one of two approvals at once through, and sends one link', async () => {
     const u = await locked()
-    const [a, b] = [await make('admin'), await make('admin')]
+    const [a, b] = [await locked('admin'), await locked('admin')]
     await ask(u)
     const id = (await caseOf(u))!.id
     const results = await Promise.all([reasonOf(approveRecovery(payload, { id, approver: a.id })), reasonOf(approveRecovery(payload, { id, approver: b.id }))])
@@ -307,7 +382,7 @@ describe('approval by a second person', () => {
 
   it('won’t approve once the time to approve has passed, and a new request then opens a fresh one', async () => {
     const u = await locked()
-    const admin = await make('admin')
+    const admin = await locked('admin')
     await ask(u)
     await backdate(u, { expiresAt: new Date(Date.now() - 1000).toISOString() })
     expect(await reasonOf(approveRecovery(payload, { id: (await caseOf(u))!.id, approver: admin.id }))).toBe('gone')
@@ -320,18 +395,21 @@ describe('approval by a second person', () => {
 
   it('approves nothing when the link can’t be sent, or the approval can’t be logged, and leaves the recovery open', async () => {
     const u = await locked()
-    const admin = await make('admin')
+    const admin = await locked('admin')
     await ask(u)
     const id = (await caseOf(u))!.id
     mailOff = true
     expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('notSent')
     mailOff = false
     expect((await caseOf(u))!).toMatchObject({ status: 'open', linkHash: null, approvedBy: null, linkExpires: null })
+    expect(eventsFor(u, 'recovery-approved')).toHaveLength(0)
     logOff = 'recovery-approved'
     expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('notSent')
     logOff = null
     expect((await caseOf(u))!).toMatchObject({ status: 'open', linkHash: null })
-    expect(mailFor(u, 'link')).toHaveLength(0)
+    // The link went out before the log failed, and it doesn't work.
+    expect(mailFor(u, 'link')).toHaveLength(1)
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('expired')
     expect(await isOnFor(payload, u.id)).toBe(true)
     // With the site's own sender gone and no email adapter, nothing can be sent either.
     const r = optionsOf(payload).recovery!
@@ -344,7 +422,8 @@ describe('approval by a second person', () => {
     }
     expect((await caseOf(u))!.status).toBe('open')
     expect(await reasonOf(approveRecovery(payload, { id, approver: admin.id }))).toBe('ok')
-    expect(mailFor(u, 'link')).toHaveLength(1)
+    expect(mailFor(u, 'link')).toHaveLength(2)
+    expect(eventsFor(u, 'recovery-approved')).toHaveLength(1)
   })
 
   it('declines an open or an approved recovery, and the link stops working', async () => {
@@ -354,17 +433,55 @@ describe('approval by a second person', () => {
     expect((await caseOf(u))!).toMatchObject({ status: 'declined', declinedBy: admin.id, linkHash: null })
     expect(await useRecovery(payload, { token })).toBe('expired')
     expect(await isOnFor(payload, u.id)).toBe(true)
-    expect(await reasonOf(approveRecovery(payload, { id, approver: (await make('admin')).id }))).toBe('gone')
+    expect(await reasonOf(approveRecovery(payload, { id, approver: (await locked('admin')).id }))).toBe('gone')
     expect(await reasonOf(declineRecovery(payload, { id, approver: admin.id }))).toBe('gone')
-    expect(eventsFor(u, 'recovery-declined')[0]!.detail).toEqual({ by: admin.id })
+    expect(eventsFor(u, 'recovery-declined')[0]!.detail).toEqual({ by: admin.id, notified: true })
+    expect(mailFor(u, 'declined')).toHaveLength(1)
+    // Declined even when the holder can't be told, and the record says so.
+    const v = await locked()
+    await ask(v)
+    mailOff = true
+    await declineRecovery(payload, { id: (await caseOf(v))!.id, approver: admin.id })
+    expect((await caseOf(v))!.status).toBe('declined')
+    expect(eventsFor(v, 'recovery-declined')[0]!.detail).toEqual({ by: admin.id, notified: false })
+  })
+
+  it('refuses an approver who has no second step of their own, unless the site turns that off', async () => {
+    const u = await locked()
+    const bare = await make('admin')
+    await ask(u)
+    const id = (await caseOf(u))!.id
+    expect(await reasonOf(approveRecovery(payload, { id, approver: bare.id }))).toBe('notAllowed')
+    expect(await listRecoveries(payload, { approver: bare.id })).toEqual([])
+    const r = optionsOf(payload).recovery!
+    r.approverNeedsTwoStep = false
+    try {
+      expect(await reasonOf(approveRecovery(payload, { id, approver: bare.id }))).toBe('ok')
+    } finally {
+      r.approverNeedsTwoStep = true
+    }
+  })
+
+  it('checks the approver again when the link is used', async () => {
+    const { u, admin, token } = await approved()
+    await payload.db.updateOne({ collection: 'users', where: { id: { equals: admin.id } } as never, data: { site: 'south' } })
+    expect(await useRecovery(payload, { token })).toBe('expired')
+    expect(await isOnFor(payload, u.id)).toBe(true)
+    expect((await caseOf(u))!).toMatchObject({ status: 'expired', linkHash: null })
+    expect(eventsFor(u, 'recovery-refused').at(-1)!.detail).toMatchObject({ step: 'use', by: admin.id, approverRefused: true })
+    // An approver who has since lost their own second step is refused the same way.
+    const next = await approved()
+    await resetFor(payload, next.admin.id)
+    expect(await useRecovery(payload, { token: next.token })).toBe('expired')
+    expect(await isOnFor(payload, next.u.id)).toBe(true)
   })
 })
 
 describe('an account someone else looks after', () => {
   it('is approved only by the person the site names for it, and an admin can’t stand in', async () => {
-    const keeper = await make('member')
+    const keeper = await locked('member')
     const other = await make('member')
-    const admin = await make('admin')
+    const admin = await locked('admin')
     const young = await locked('looked-after', { keeper: keeper.id })
     await ask(young)
     const id = (await caseOf(young))!.id
@@ -438,6 +555,27 @@ describe('the emailed link', () => {
     expect(await useRecovery(payload, { token })).toBe('expired')
   })
 
+  it('says failed and keeps the link working when part of the reset wasn’t written, and finishes on the next press', async () => {
+    const { u, token } = await approved()
+    const session = await signIn(payload, { email: u.email, password: PW, code: codeFor(u.key, Date.now() + 30_000) })
+    const db = payload.db
+    const real = db.updateOne.bind(db)
+    db.updateOne = (async (args: { collection: string; data: Record<string, unknown> }) => {
+      if (args.collection === 'users' && 'sessions' in args.data) throw new Error('the database is down')
+      return real(args as never)
+    }) as typeof db.updateOne
+    try {
+      expect(await useRecovery(payload, { token })).toBe('failed')
+    } finally {
+      db.updateOne = real
+    }
+    expect((await caseOf(u))!.status).toBe('approved')
+    expect(eventsFor(u, 'recovery-completed')).toHaveLength(0)
+    expect(await useRecovery(payload, { token })).toBe('done')
+    expect(await whoIs(session.token!)).toBeNull()
+    expect(await sessionIds(u)).toEqual([])
+  })
+
   it('resets even when the holder can’t be told afterwards, and the record says so', async () => {
     const { u, token } = await approved()
     mailOff = true
@@ -488,6 +626,43 @@ describe('recovery by the mailbox alone', () => {
     await ask(u)
     expect(mailFor(u, 'link')).toHaveLength(0)
     expect(await casesOf(u)).toBe(0)
+  })
+
+  it('refuses a password reset after a recovery by link alone, for a while', async () => {
+    const u = await locked('member')
+    await ask(u)
+    expect(await useRecovery(payload, { token: tokenFor(u) })).toBe('done')
+    expect(await passwordResetAllowed(payload, { userId: u.id })).toBe(false)
+    const token = (await payload.forgotPassword({ collection: 'users', data: { email: u.email }, disableEmail: true })) as string
+    await expect(payload.resetPassword({ collection: 'users', data: { token, password: 'a-brand-new-password-1' }, overrideAccess: true })).rejects.toThrow(/invalid or has expired/)
+    expect(await reasonOf(signIn(payload, { email: u.email, password: 'a-brand-new-password-1' }))).not.toBe('ok')
+    expect(eventsFor(u, 'password-reset-refused')).toHaveLength(1)
+    const until = new Date((await stateOf(u)).passwordResetsBlockedUntil).getTime()
+    expect(until).toBeGreaterThan(Date.now() + 23 * 3_600_000)
+    expect(mailFor(u, 'completed').at(-1)).toBeDefined()
+    // Once the time has passed, a reset goes through.
+    await setState(u, { passwordResetsBlockedUntil: new Date(Date.now() - 1000).toISOString() })
+    expect(await passwordResetAllowed(payload, { userId: u.id })).toBe(true)
+    await payload.resetPassword({ collection: 'users', data: { token, password: 'a-brand-new-password-1' }, overrideAccess: true })
+  })
+
+  it('leaves password resets alone after a recovery a second person approved', async () => {
+    const { u, token } = await approved()
+    expect(await useRecovery(payload, { token })).toBe('done')
+    expect(await passwordResetAllowed(payload, { userId: u.id })).toBe(true)
+  })
+
+  it('needs an approver once a password was set through the mailbox, until the account gives its second step again', async () => {
+    const u = await locked('member')
+    await afterPasswordReset(payload, { userId: u.id })
+    await setState(u, { emailBlockedUntil: new Date(Date.now() - 1000).toISOString() }) // well after the reset
+    await ask(u)
+    expect(mailFor(u, 'link')).toHaveLength(0)
+    expect(await casesOf(u)).toBe(0)
+    await new Promise((done) => setTimeout(done, 5))
+    await signIn(payload, { email: u.email, password: PW, code: codeFor(u.key, Date.now() + 30_000) })
+    await ask(u)
+    expect(mailFor(u, 'link')).toHaveLength(1)
   })
 
   it('leaves no working link when the email can’t be sent', async () => {
@@ -547,6 +722,10 @@ describe('after a password reset', () => {
 })
 
 describe('closed to the API', () => {
+  it('leaves the recovery collection out of GraphQL', () => {
+    expect(payload.collections['mfa-recoveries' as never]!.config.graphQL).toBe(false)
+  })
+
   it('keeps the recovery collection closed to every read and write, signed in or not', async () => {
     const { u, admin } = await approved()
     const id = (await caseOf(u))!.id
