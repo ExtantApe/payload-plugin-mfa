@@ -2,7 +2,7 @@
 
 MFA for Payload: sign in with a passkey, or with an authenticator code after the password. Emailed and recovery codes are backups, each used once, limited per account, and required by a rule you set.
 
-**Status:** early. 0.1.0 is on npm (2026-11-13). The `moveLegacyState` fixes and passkeys under Unreleased in the changelog are not released yet. Passkeys have been tested only against a software authenticator in the test suite, never on a real device or in a browser. 88 tests pass against a real Payload 3.92 with an in-memory MongoDB, covering every factor, replays, the limits (including 40 tries at once), remembered browsers, per-session expiry, the required rule, the login endpoint, and races with Payload's own sign-in (a sign-in begun earlier can't undo two-step or reuse a code). It's extracted from the version a live site runs, but this package itself isn't in use on any site yet, and it has no screens of its own: your site builds the sign-in and settings pages.
+**Status:** early. 0.2.1 is the latest release. Recovery, under Unreleased in the changelog, is not released yet and no site uses it. Passkeys have been tested only against a software authenticator in the test suite, never on a real device or in a browser. 128 tests pass against a real Payload 3.92 with an in-memory MongoDB, covering every factor, replays, the limits (including 40 tries at once), remembered browsers, per-session expiry, the required rule, the login endpoint, races with Payload's own sign-in, passkeys, and recovery with every refusal (nobody signed in, the person themselves, the wrong role, another location, used and expired links, a rule that throws, email that can't be sent). It's extracted from the version a live site runs, and it has no screens of its own: your site builds the sign-in, settings and recovery pages.
 
 ## What it does
 
@@ -12,11 +12,12 @@ MFA for Payload: sign in with a passkey, or with an authenticator code after the
 - **Required by your rule.** `requiredFor` decides who must have it. It's checked at sign-in, on every refresh, and on every request for open sessions, and if it throws the account counts as required. A required account that hasn't enrolled can't sign in, so a stolen password can't enrol its own phone. Staff can open a short window with `allowEnrollment`.
 - **Remembered browsers.** After a code, the site can set a cookie so the password alone works for 24 hours. A new password or a new app ends it. A session can't outlive the code it came from, counted per session, so one device's code never extends another.
 - **After a password reset,** emailed codes are off for 24 hours, since the mailbox has just proved itself. The plugin does this by itself after Payload's `resetPassword`.
+- **A way back.** With `recovery` set, someone who lost their app and recovery codes asks by email, a second person approves it where your rule says so, and a single-use link resets two-step. The holder is told, every session ends, and each recovery is kept on record.
 - **Nothing readable.** The secret is sealed with AES-256-GCM, using a key derived from your app secret. Codes are stored hashed. The state lives in its own `mfa-state` collection (one document per account), hidden from every API read and never written by Payload's sign-in.
 
 ## On its own, and with others
 
-**On its own:** it adds its own `mfa-state` and tries collections beside your users collection. Your server code calls `signIn`, `start`, `confirm` and `verify`, and your site builds the pages. API keys can't be on the same collection.
+**On its own:** it adds its own `mfa-state` and tries collections beside your users collection (plus `mfa-recoveries` when recovery is on). Your server code calls `signIn`, `start`, `confirm` and `verify`, and your site builds the pages. API keys can't be on the same collection.
 
 **Needs:** Payload `^3.90.0` as a peer dependency. No other EXTANT APE plugin is required.
 
@@ -90,6 +91,32 @@ mfa({ passkeys: { rpID: 'example.com', origins: ['https://example.com'], rpName:
 - **Events:** `passkey-added`, `passkey-removed`, `passkey-renamed`, `passkey-signed-in` and `passkey-refused`. None carry a key, a credential id, a name or an address.
 - **Not covered:** attestation checks, Hats step-up with a passkey, and any screen. An account that must have two-step and has only a passkey can't sign in with its password; it uses the passkey.
 
+## Recovery
+
+Off until you set `recovery`. It's for someone who lost their authenticator app and their recovery codes, or their only passkey. A single-use emailed link resets two-step, and for the accounts you choose a second person has to approve it first.
+
+```ts
+mfa({
+  recovery: {
+    link: (token) => `https://example.com/recover/${token}`,
+    needsApproval: ({ account }) => account.role !== 'member',
+    canApprove: ({ approver, account }) => approver.role === 'admin' && approver.site === account.site,
+  },
+})
+```
+
+- **Ask:** call `requestRecovery(payload, { email, req })` from your lost-my-code form. It answers the same whatever the address, so say "if that account uses two-step, we've sent instructions". Each account gets 3 requests per 15 minutes (`limits.recovery`) and one recovery at a time.
+- **Who needs a second person:** `needsApproval`. Only an exact `false` sends the link straight to the account's own address. Any other answer, a thrown error or no rule at all means an approver is needed. The holder then gets a notice that someone asked, and nothing else changes.
+- **Who may approve:** `canApprove`. Only an exact `true` passes. Any other answer or a thrown error refuses, and with no rule nobody can approve. The plugin always refuses an approver who is the account itself. If one person can hold several accounts on your site, check for that in this rule.
+- **An account someone else looks after** (a child's, say): keep `needsApproval` on for it, and have `canApprove` pass only the person your site has on record for that account. The plugin knows nothing about how your site links them. If the account's own address can't take mail, your own `send` decides where the link goes.
+- **Approve or decline:** `listRecoveries(payload, { approver })` gives the open recoveries that person may act on. `approveRecovery(payload, { id, approver, note })` emails the link. `declineRecovery(payload, { id, approver })` ends the recovery, and a link already sent stops working. `approver` is the signed-in person's id, and `note` is their own line on how they checked who the person is. A refusal is always `MfaRefused` with reason `notAllowed`, whether or not the recovery exists. An approver has 72 hours (`approveWithinHours`).
+- **Use:** your page at `link(token)` shows a button, and the button calls `useRecovery(payload, { token })`. Don't call it when the page loads, because mail scanners open links. It returns `done`, `expired` (unknown, used, declined or out of time, without saying which) or `failed`. The link works once, for 24 hours (`linkHours`). `done` means `resetFor` ran: the app, recovery codes and passkeys are gone, every session has ended, and the account has 24 hours (`enrollHours`) to set up again.
+- **It fails closed.** If the notice or the link can't be sent, or your `onEvent` throws while a request or an approval is being recorded, nothing is opened or approved. With no `send` of your own and no email adapter, nothing is sent, because Payload would write a working link to the server log.
+- **The holder is told** when someone asks (where an approver is needed), by the link itself, and once two-step has been reset. Pass `send` for your own wording and sender. It gets `{ kind, to, account, approver, link, hours }`. The default is plain English through `payload.sendEmail`.
+- **The record.** Each recovery stays in the hidden `mfa-recoveries` collection: whose account, who approved or declined it, when, how (`approved` or `link`) and the approver's note. Only the link's hash is kept. The events are `recovery-requested`, `recovery-approved`, `recovery-declined`, `recovery-refused` and `recovery-completed`, plus the `reset` that `resetFor` sends. None carry a token or an address. (`recovery-used` and `recovery-renewed` are about recovery codes.)
+- **Password resets.** Payload's own forgot-password link already works once and expires. With `recovery` set, after Payload's `resetPassword` the plugin ends every session except the one the reset made, emails the holder and sends a `password-reset` event. After a reset through your own form, call `afterPasswordReset(payload, { userId, keepSession })`.
+- **Not covered:** a link for the holder to cancel a recovery, a waiting period after one, messages to approvers (use the `recovery-requested` event) and any screen. Recovery by the mailbox alone is refused for 24 hours after a password reset. A password reset straight after such a recovery isn't refused, so keep `needsApproval` on for accounts that matter.
+
 ## Moving from state kept on the account
 
 If your site kept two-step state in a group on the account (the first site did, as `twoStep`):
@@ -108,7 +135,7 @@ Until an account's old state is moved, that account can't sign in, so nothing ru
 - **The plugin's own state writes go straight to the database,** so collection hooks (an audit trail's included) don't see them; `onEvent` is the record.
 - **The try limit orders tries by each server's clock.** If your servers' clocks disagree, a burst could get a few extra tries through. Keep clocks in sync (they are on any managed host).
 - **Old tries are deleted** as new ones arrive, so the try table stays small.
-- **The emailed code's default wording is English.** Pass `sendEmailCode` for your own.
+- **The emailed code's default wording is English.** Pass `sendEmailCode` for your own. The same goes for recovery messages and `recovery.send`.
 
 ## Commands
 

@@ -121,7 +121,7 @@ export async function saveIfUnchanged(payload: Payload, userId: string | number,
  */
 async function builtIn(payload: Payload, kind: LimitKind, key: string): Promise<boolean> {
   const o = optionsOf(payload)
-  const max = kind.startsWith('emailCode') ? o.limits.emailCode : kind.startsWith('passkey') ? o.limits.passkey : o.limits.code
+  const max = kind.startsWith('emailCode') ? o.limits.emailCode : kind.startsWith('passkey') ? o.limits.passkey : kind.startsWith('recovery') ? o.limits.recovery : o.limits.code
   const keyHash = createHash('sha256').update(`${payload.secret}|mfa|${kind}|${key}`).digest('hex')
   const now = Date.now()
   const at = new Date(now).toISOString()
@@ -145,7 +145,7 @@ export async function clearAccountTries(payload: Payload, userId: string | numbe
 }
 
 /** True to allow. Refuses on any error (fails closed). */
-export async function allowed(payload: Payload, kind: 'code' | 'emailCode' | 'passkey' | 'passkeyOptions', userId: string | number | null, req?: PayloadRequest, opts: { addressAlreadyCounted?: boolean } = {}): Promise<boolean> {
+export async function allowed(payload: Payload, kind: 'code' | 'emailCode' | 'passkey' | 'passkeyOptions' | 'recovery', userId: string | number | null, req?: PayloadRequest, opts: { addressAlreadyCounted?: boolean } = {}): Promise<boolean> {
   const o = optionsOf(payload)
   const check = async (k: LimitKind, key: string) => (o.limit ? (await o.limit({ kind: k, key, req })) === true : builtIn(payload, k, key))
   try {
@@ -296,7 +296,7 @@ export async function hasUnmovedState(payload: Payload, o: Resolved, userId: str
 /** A refusal a site can show, with a stable reason. */
 export class MfaRefused extends Error {
   constructor(
-    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys',
+    readonly reason: 'notFound' | 'notOn' | 'alreadyOn' | 'needsCode' | 'wrongCode' | 'tooMany' | 'noPending' | 'busy' | 'passkeysOff' | 'wrongPasskey' | 'badName' | 'tooManyPasskeys' | 'recoveryOff' | 'notAllowed' | 'gone' | 'notSent',
     message: string,
   ) {
     super(message)

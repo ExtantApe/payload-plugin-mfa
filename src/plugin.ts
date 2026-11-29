@@ -1,6 +1,7 @@
 import { AuthenticationError, Forbidden, generatePayloadCookie, type AuthStrategy, type CollectionAfterOperationHook, type CollectionBeforeLoginHook, type CollectionBeforeOperationHook, type CollectionConfig, type Config, type Endpoint, type Payload, type Plugin } from 'payload'
 
 import { afterPasswordSet, rememberValue } from './api.js'
+import { afterPasswordReset } from './recovery.js'
 import { hasPasskeys, passkeySignIn, passkeySignInOptions } from './passkeys.js'
 import {
   acceptCode,
@@ -99,6 +100,35 @@ function passkeyCollection(o: Resolved): CollectionConfig {
   }
 }
 
+/**
+ * One document per recovery. Written only by this plugin, and kept afterwards as the record of who approved whose
+ * recovery, when and how. Only the link's hash is stored.
+ */
+function recoveryCollection(o: Resolved): CollectionConfig {
+  return {
+    slug: o.recoveries,
+    admin: { hidden: true },
+    access: { read: never, create: never, update: never, delete: never },
+    fields: [
+      { name: 'user', type: 'text', required: true, index: true },
+      // The account's id while the recovery is open or approved, and a random value afterwards: one live recovery per account.
+      { name: 'liveKey', type: 'text', required: true, unique: true, index: true },
+      { name: 'status', type: 'text', required: true, index: true },
+      { name: 'how', type: 'text' },
+      { name: 'requestedAt', type: 'date' },
+      { name: 'expiresAt', type: 'date' },
+      { name: 'approvedBy', type: 'text' },
+      { name: 'approvedAt', type: 'date' },
+      { name: 'note', type: 'text' },
+      { name: 'linkHash', type: 'text', index: true },
+      { name: 'linkExpires', type: 'date' },
+      { name: 'usedAt', type: 'date' },
+      { name: 'declinedBy', type: 'text' },
+      { name: 'declinedAt', type: 'date' },
+    ],
+  }
+}
+
 /** Challenges for passkeys: random, used once, short-lived. */
 function challengeCollection(o: Resolved): CollectionConfig {
   return {
@@ -176,11 +206,28 @@ const beforeOperation: CollectionBeforeOperationHook = async ({ operation, req }
   if (!fresh) throw new Forbidden(req.t)
 }
 
+/** The session id inside a token Payload has just signed. Read, never trusted: it only picks which of the account's own sessions stays. */
+const sidOf = (token: unknown): string | null => {
+  if (typeof token !== 'string') return null
+  try {
+    const sid = (JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')) as { sid?: unknown }).sid
+    return typeof sid === 'string' && sid ? sid : null
+  } catch {
+    return null
+  }
+}
+
 /** A password reset by email: the mailbox just proved itself, so it can't be the second step for a while. */
 const afterOperation: CollectionAfterOperationHook = async ({ operation, req, result }) => {
   if (operation !== 'resetPassword') return result
   const id = (result as { user?: { id?: string | number } } | undefined)?.user?.id
-  if (id !== undefined) await afterPasswordSet(req.payload, { userId: id, req })
+  if (id === undefined) return result
+  if (!optionsOf(req.payload).recovery) {
+    await afterPasswordSet(req.payload, { userId: id, req })
+    return result
+  }
+  // With recovery on: the session this reset just made stays, every other one ends, and the holder is told.
+  await afterPasswordReset(req.payload, { userId: id, keepSession: sidOf((result as { token?: unknown }).token) ?? 'newest', req })
   return result
 }
 
@@ -368,7 +415,9 @@ export const mfa =
       onEvent: options.onEvent,
       legacyUserField: options.legacyUserField,
       keyDerivation: { salt: options.keyDerivation?.salt ?? 'payload-plugin-mfa', info: options.keyDerivation?.info ?? 'two-step-secret' },
-      limits: { code: options.limits?.code ?? 5, emailCode: options.limits?.emailCode ?? 3, passkey: options.limits?.passkey ?? 10, windowMinutes: options.limits?.windowMinutes ?? 15 },
+      limits: { code: options.limits?.code ?? 5, emailCode: options.limits?.emailCode ?? 3, passkey: options.limits?.passkey ?? 10, recovery: options.limits?.recovery ?? 3, windowMinutes: options.limits?.windowMinutes ?? 15 },
+      recoveries: 'mfa-recoveries',
+      recovery: options.recovery ? { ...options.recovery, approveWithinHours: options.recovery.approveWithinHours ?? 72, linkHours: options.recovery.linkHours ?? 24, enrollHours: options.recovery.enrollHours ?? 24 } : null,
       passkeyStore: 'mfa-passkeys',
       challenges: 'mfa-challenges',
       passkeyConfig: options.passkeys
@@ -402,6 +451,13 @@ export const mfa =
       if (!(p.maxPerAccount >= 1 && p.maxPerAccount <= 100)) throw new Error('mfa: passkeys `maxPerAccount` must be 1 to 100.')
       for (const slug of [o.passkeyStore, o.challenges]) if ((config.collections ?? []).some((c) => c.slug === slug)) throw new Error(`mfa: a collection "${slug}" already exists.`)
     }
+    if (o.recovery) {
+      const r = o.recovery
+      if (typeof r.link !== 'function') throw new Error('mfa: recovery needs `link`, a function that turns a token into the address of your recovery page.')
+      for (const name of ['needsApproval', 'canApprove', 'send'] as const) if (r[name] !== undefined && typeof r[name] !== 'function') throw new Error(`mfa: recovery \`${name}\` must be a function.`)
+      for (const name of ['approveWithinHours', 'linkHours', 'enrollHours'] as const) if (!(typeof r[name] === 'number' && r[name] > 0 && r[name] <= 24 * 14)) throw new Error(`mfa: recovery \`${name}\` must be more than 0 and at most 336 (14 days).`)
+      if ((config.collections ?? []).some((c) => c.slug === o.recoveries)) throw new Error(`mfa: a collection "${o.recoveries}" already exists.`)
+    }
     for (const slug of [o.attempts, o.stateSlug]) if ((config.collections ?? []).some((c) => c.slug === slug)) throw new Error(`mfa: a collection "${slug}" already exists.`)
     if (o.rememberHours * 3600 <= ((typeof users.auth === 'object' && users.auth.tokenExpiration) || 7200))
       throw new Error('mfa: `rememberHours` must be longer than the collection’s `auth.tokenExpiration`.')
@@ -429,6 +485,7 @@ export const mfa =
         stateCollection(o),
         attemptsCollection(o),
         ...(o.passkeyConfig ? [passkeyCollection(o), challengeCollection(o)] : []),
+        ...(o.recovery ? [recoveryCollection(o)] : []),
       ],
       custom: { ...config.custom, mfa: o },
       onInit: async (payload) => {

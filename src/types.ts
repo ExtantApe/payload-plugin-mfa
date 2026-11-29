@@ -48,6 +48,12 @@ export type MfaEvent = {
     | 'passkey-renamed'
     | 'passkey-signed-in'
     | 'passkey-refused'
+    | 'recovery-requested'
+    | 'recovery-approved'
+    | 'recovery-declined'
+    | 'recovery-refused'
+    | 'recovery-completed'
+    | 'password-reset'
   /** The account's id, or an empty string when a refused passkey sign-in never named one. */
   user: string
   req?: PayloadRequest
@@ -56,7 +62,7 @@ export type MfaEvent = {
 }
 
 /** What the limiter counts. Keys are built by the plugin, never by a caller. */
-export type LimitKind = 'code' | 'emailCode' | 'code-address' | 'emailCode-address' | 'passkey' | 'passkey-address' | 'passkeyOptions' | 'passkeyOptions-address'
+export type LimitKind = 'code' | 'emailCode' | 'code-address' | 'emailCode-address' | 'passkey' | 'passkey-address' | 'passkeyOptions' | 'passkeyOptions-address' | 'recovery' | 'recovery-address'
 /** Resolve true to allow. Anything else, or throwing, refuses. */
 export type Limiter = (args: { kind: LimitKind; key: string; req?: PayloadRequest }) => boolean | Promise<boolean>
 
@@ -71,6 +77,46 @@ export type PasskeyOptions = {
   maxPerAccount?: number
   /** How long a challenge lives, in minutes. Default 5. */
   challengeMinutes?: number
+}
+
+/** A message the plugin sends about a recovery. `link` is set for the `link` kind only. Never a code or a secret. */
+export type RecoveryMessage = {
+  payload: Payload
+  /** `link`: the single-use link. `requested`: someone asked, and an approver has to agree. `completed`: two-step was reset. `password-reset`: the password changed. */
+  kind: 'link' | 'requested' | 'completed' | 'password-reset'
+  /** The account's own address, or null when it has none. */
+  to: string | null
+  account: { id: string | number; email?: string | null }
+  /** The approver's id, once there is one. */
+  approver?: string | null
+  link?: string
+  /** How long the link works, or how long an approver has, in hours. */
+  hours?: number
+  req?: PayloadRequest
+}
+
+export type RecoveryOptions = {
+  /** The address of the page on your site that takes the emailed token, such as `https://example.com/recover/<token>`. */
+  link: (token: string) => string
+  /**
+   * Whether a second person has to approve this account's recovery. Only exactly `false` skips approval, and the link
+   * then goes straight to the account's own address. Anything else, or throwing, means approval is needed. Default:
+   * everyone needs approval.
+   */
+  needsApproval?: (args: { account: MfaUser; req?: PayloadRequest }) => boolean | Promise<boolean>
+  /**
+   * Whether `approver` may approve or decline the recovery of `account`. Only exactly `true` allows it; anything else,
+   * or throwing, refuses. The plugin itself always refuses an approver who is the account. Default: nobody.
+   */
+  canApprove?: (args: { approver: MfaUser; account: MfaUser; req?: PayloadRequest }) => boolean | Promise<boolean>
+  /** Sends every recovery message. Default: `payload.sendEmail` with plain English text, to the account's own address. */
+  send?: (message: RecoveryMessage) => Promise<unknown>
+  /** How long an approver has, in hours. Default 72. */
+  approveWithinHours?: number
+  /** How long the emailed link works, in hours. Default 24. */
+  linkHours?: number
+  /** How long the account has to set two-step up again after the link is used, in hours. Default 24, at most 336. */
+  enrollHours?: number
 }
 
 export type MfaOptions = {
@@ -96,7 +142,7 @@ export type MfaOptions = {
   /** The site's limiter. Default: a built-in one with hashed keys. */
   limit?: Limiter
   /** Built-in limiter: tries per window, per account. Defaults: 5 codes and 3 email codes per 15 minutes. */
-  limits?: { code?: number; emailCode?: number; passkey?: number; windowMinutes?: number }
+  limits?: { code?: number; emailCode?: number; passkey?: number; recovery?: number; windowMinutes?: number }
   /** The client's address, for an extra per-address limit on top of the per-account one. Optional. */
   clientAddress?: (req: PayloadRequest) => string | null
   /** Sends an emailed code. Default: `payload.sendEmail` with plain text. */
@@ -108,6 +154,11 @@ export type MfaOptions = {
    * the code. The authenticator app and recovery codes stay as the fallback.
    */
   passkeys?: PasskeyOptions
+  /**
+   * Recovery for someone who lost their second step. Off unless this is set. A single-use emailed link resets two-step,
+   * after a second person approves it where your rule asks for that. Also tells the holder after a password reset.
+   */
+  recovery?: RecoveryOptions
   /** Add `POST /api/<users>/mfa/login` for sites without server actions. Default false. */
   endpoint?: boolean
 }
@@ -116,9 +167,11 @@ export type Resolved = Required<Pick<MfaOptions, 'users' | 'issuer' | 'rememberH
   Pick<MfaOptions, 'requiredFor' | 'limit' | 'clientAddress' | 'sendEmailCode' | 'onEvent' | 'legacyUserField'> & {
     stateSlug: string
     keyDerivation: { salt: string; info: string }
-    limits: { code: number; emailCode: number; passkey: number; windowMinutes: number }
+    limits: { code: number; emailCode: number; passkey: number; recovery: number; windowMinutes: number }
     attempts: string
     passkeyStore: string
     challenges: string
     passkeyConfig: (Required<PasskeyOptions>) | null
+    recoveries: string
+    recovery: (RecoveryOptions & { approveWithinHours: number; linkHours: number; enrollHours: number }) | null
   }
