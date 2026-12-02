@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `useRecovery` answers `failed` when the read that looks up the link throws, instead of throwing out of the call. Nothing is moved, so the link works on the next press. `listRecoveries` returns an empty list when its read throws. The error when the check before an approval is recorded can't be read now says nothing was approved.
+
+Tested: 2 new tests (168 in all) on in-memory MongoDB with made-up accounts, failing the read in each function; both fail on the previous code. Not tested: a real database outage.
+
 ## 0.3.0 (2026-11-29)
 
 - **This is not a security release. It adds recovery for a lost second step. A host that doesn't set `recovery` needs to do nothing, apart from adding the new `LimitKind` and `MfaEvent` kinds if its own code lists every one. A host that sets `recovery` must also set `cancelLink`, and needs MongoDB.** While the version is 0.x, a range like `^0.2.0` doesn't install 0.3.0.
