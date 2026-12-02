@@ -1,5 +1,20 @@
 # Test audit
 
+## 2026-12-02: recovery reads that fail answer failed or an empty list
+
+Promises from the README's Approve or decline and Use lines: `useRecovery` answers `failed` when the read that looks up the link throws, and moves nothing; `listRecoveries` returns `[]` when its read throws; the error before an approval is recorded says nothing was approved. Covered by `test/recovery.test.ts > a read that fails` (2 tests, 70 for recovery, 168 in the suite), on real Payload 3.92 and in-memory MongoDB with the read made to throw. Both fail on the code before the change.
+
+| Promise | Test |
+| --- | --- |
+| A failed lookup answers `failed` and writes nothing, and the link works on the next press | `… > answers failed from useRecovery, and moves nothing, so the link still works after` |
+| A failed read lists nothing | `… > lists nothing from listRecoveries` |
+
+### Gaps skipped, and why
+
+- **The wording of the check-before-recording error.** It is a message, and no caller branches on it.
+- **A press that follows a dead link.** `failed` there is covered by the cancel and finished tests of the entries below, not by a new test.
+- **A real database outage.** Reads are made to throw; nothing else is mocked.
+
 ## 2026-11-29: decline, cancel, approve and use when a write fails
 
 Promises from the README's Approve or decline, Use, Cancel and fails-closed lines: no answer says a recovery is stopped, finished or canceled unless its link no longer works, and an unclear database answer is reported as unclear, with a step the person can take. Each is mapped to `test/recovery.test.ts > a stopped, finished or canceled answer only when the link is dead` (8 tests, 68 for recovery, 166 in the suite), on real Payload 3.92 and in-memory MongoDB, with the same made-up failures as the entry below. All 8 fail on the commit before this change; the other 60 recovery tests pass on both.
