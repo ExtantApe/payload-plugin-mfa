@@ -76,8 +76,16 @@ jobs:
           [[ "$(jq -r .base.ref <<<"$pr_json")" == "$DEFAULT_BRANCH" ]] || refuse "PR does not target $DEFAULT_BRANCH"
           [[ "$(jq -r .head.sha <<<"$pr_json")" == "$HEAD_SHA" ]] || refuse "PR head moved since the review (now $(jq -r .head.sha <<<"$pr_json"))"
 
-          if gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' \
-             | grep -q '^\.github/'; then
+          # The file list goes into a variable first: a failed listing stops the run (set -e), and grep never
+          # sits in a pipe, so it cannot end the listing early with SIGPIPE.
+          files="$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+                     --jq '.[] | "F " + .filename, (if .previous_filename then "P " + .previous_filename else empty end)')" \
+            || refuse "could not list the PR's files"
+          listed="$(grep -c '^F ' <<<"$files" || true)"
+          changed="$(jq -r .changed_files <<<"$pr_json")"
+          [[ "$changed" =~ ^[0-9]+$ ]] || refuse "could not read the PR's changed file count"
+          [[ "$changed" -le "$listed" ]] || refuse "PR has $changed changed files but only $listed were listed"
+          if grep -q '^[FP] \.github/' <<<"$files"; then
             refuse "PR changes .github/; the owner merges those"
           fi
 
@@ -90,8 +98,9 @@ jobs:
             || refuse "security-review status was not posted by the owner's account"
 
           # CI on this exact SHA, from GitHub Actions only, latest run of each check.
-          checks="$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?filter=latest&per_page=100" \
-                     --jq '[.check_runs[] | select(.app.slug == "github-actions") | {name, status, conclusion}]')"
+          checks="$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?filter=latest&per_page=100" \
+                     --jq '.check_runs[] | select(.app.slug == "github-actions") | {name, status, conclusion}' | jq -s .)" \
+            || refuse "could not read the check runs"
           concl() { jq -r --arg n "$1" '[.[] | select(.name == $n)][0] | if . == null then "missing" elif .status != "completed" then "pending" else .conclusion end' <<<"$checks"; }
           bad="$(jq -r '[.[] | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not)) | .name] | join(", ")' <<<"$checks")"
           [[ -z "$bad" ]] || refuse "checks not green: $bad"
