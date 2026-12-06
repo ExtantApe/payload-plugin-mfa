@@ -6,6 +6,10 @@
 
 Tested: 2 new tests (168 in all) on in-memory MongoDB with made-up accounts, failing the read in each function; both fail on the previous code. Not tested: a real database outage.
 
+- Docs: `failed` from `useRecovery` also covers a dead link, and `listRecoveries` returns `[]` when a read fails. Test audit entry added.
+
+Tested: docs only; the suite still passes (168 tests). Not tested: no code changed apart from a comment.
+
 ## 0.3.0 (2026-11-29)
 
 - **This is not a security release. It adds recovery for a lost second step. A host that doesn't set `recovery` needs to do nothing, apart from adding the new `LimitKind` and `MfaEvent` kinds if its own code lists every one. A host that sets `recovery` must also set `cancelLink`, and needs MongoDB.** While the version is 0.x, a range like `^0.2.0` doesn't install 0.3.0.

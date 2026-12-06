@@ -585,8 +585,9 @@ async function resetComplete(payload: Payload, o: On, userId: string, started: n
  * The emailed link's button. `expired` for anything that isn't a live link (unknown, used, declined, past its time, or
  * an approver who may no longer approve), without saying which. `done` once two-step is reset: the app, recovery codes
  * and passkeys are gone, every session is ended and the account has a window to set up again. `failed` when any part of
- * the reset wasn't written; the link then still works, and using it again finishes the reset, unless the holder's
- * cancel was answered `finished` in the meantime, in which case the recovery stays ended. Marks the link used in
+ * the reset wasn't written or the lookup read failed. The link may still work, and using it again then finishes the
+ * reset, but `failed` also covers a dead link, for instance when the holder's cancel was answered `finished` in the
+ * meantime and the recovery stays ended. Marks the link used in
  * one conditional write, so two presses can't both reset. After a recovery by link alone, password resets are refused
  * for `emailBlockHours`, or until the window to set up again closes if that is later.
  */
