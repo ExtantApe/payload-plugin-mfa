@@ -6,6 +6,7 @@ name: Merge bot
 #   - the latest security-review commit status on that head is success and was posted by the owner's account;
 #   - the PR touches nothing under .github/ (workflow changes stay with the owner).
 # The merge itself passes the same SHA, so a push between the checks and the merge makes GitHub refuse it.
+# The merge is a plain merge commit (D419), never a squash.
 # Never checks out or runs PR code. The app key lives in the merge-bot environment, which only main can use.
 # Trigger: gh workflow run merge-bot.yml --ref main -f pr=<number> -f head_sha=<full sha>
 
@@ -112,6 +113,6 @@ jobs:
           esac
 
           # Merge with the reviewed SHA pinned: GitHub answers 409 if the head moved after the checks above.
-          merged="$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f sha="$HEAD_SHA" -f merge_method=squash --jq .sha)" \
+          merged="$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f sha="$HEAD_SHA" -f merge_method=merge --jq .sha)" \
             || refuse "GitHub refused the merge (head moved, conflict, or rules)"
           echo "Merged PR #$PR (head $HEAD_SHA) as $merged" | tee -a "$GITHUB_STEP_SUMMARY"
