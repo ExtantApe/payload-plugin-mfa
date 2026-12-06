@@ -29,7 +29,7 @@ let duringEvent: { type: MfaEvent['type']; run: () => Promise<void> } | null = n
  * made, `land` makes it and then answers with an error. While `find` is true, reads by id, or by either of two
  * conditions, fail.
  */
-type Fault = { update?: (a: { data: Record<string, unknown> }) => 'throw' | 'land' | undefined; find?: boolean }
+type Fault = { update?: (a: { data: Record<string, unknown> }) => 'throw' | 'land' | undefined; find?: boolean; findWhen?: (a: any) => boolean }
 let fault: Fault | null = null
 /** What the cancel passed on to the site's log and messages, from the request. */
 const cancelSaw: { url?: string; query?: unknown; search?: string; context?: unknown }[] = []
@@ -160,6 +160,7 @@ beforeAll(async () => {
   }
   const realFind = payload.find.bind(payload)
   ;(payload as unknown as { find: (a: any) => Promise<unknown> }).find = async (a: any) => {
+    if (a.collection === 'mfa-recoveries' && fault?.findWhen?.(a)) throw new Error('the database is down')
     if (fault?.find && a.collection === 'mfa-recoveries' && (a.where?.id || a.where?.or)) throw new Error('the database is down')
     return realFind(a)
   }
@@ -714,6 +715,32 @@ describe('a link works only once it was sent, recorded and stored', () => {
     expect(await useRecovery(payload, { token: tokenFor(w) })).toBe('expired')
     expect(eventsFor(w, 'recovery-canceled').map((e) => e.detail)).toEqual([{ was: 'link', by: null, notified: false }])
     expect(await isOnFor(payload, w.id)).toBe(true)
+  })
+})
+
+describe('a read that fails', () => {
+  const isLinkRead = (a: any) => JSON.stringify(a.where).includes('linkHash')
+  it('answers failed from useRecovery, and moves nothing, so the link still works after', async () => {
+    const { u, token } = await approved()
+    const before = await caseOf(u)
+    fault = { findWhen: isLinkRead }
+    expect(await useRecovery(payload, { token })).toBe('failed')
+    fault = null
+    const after = await caseOf(u)
+    expect(after!.status).toBe(before!.status)
+    expect(await isOnFor(payload, u.id)).toBe(true)
+    expect(eventsFor(u, 'recovery-completed')).toHaveLength(0)
+    expect(await useRecovery(payload, { token })).toBe('done')
+  })
+
+  it('lists nothing from listRecoveries', async () => {
+    const u = await locked()
+    const admin = await locked('admin')
+    await ask(u)
+    expect((await listRecoveries(payload, { approver: admin.id })).length).toBeGreaterThan(0)
+    fault = { findWhen: () => true }
+    expect(await listRecoveries(payload, { approver: admin.id })).toEqual([])
+    fault = null
   })
 })
 

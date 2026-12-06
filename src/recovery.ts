@@ -210,7 +210,7 @@ async function stopPending(payload: Payload, o: On, p: Pending, recorded: boolea
 /** Throws `Gone` unless it is still this recovery waiting to go live with no cancel asked, and throws if that can't be read. */
 async function stillPending(payload: Payload, o: On, p: Pending): Promise<void> {
   const still = await cases.tryMove(payload, o, [...pendingWhere(p), NOT_ASKED], { cancelAskedAt: null })
-  if (still === FAILED) throw new Error('mfa: a recovery couldn’t be checked before it was recorded')
+  if (still === FAILED) throw new Error('mfa: a recovery couldn’t be checked before its approval was recorded, so nothing was approved')
   if (!still) throw new Gone()
 }
 
@@ -449,7 +449,13 @@ export async function listRecoveries(payload: Payload, args: { approver: unknown
   const o = on(payload)
   const approver = await accountOf(payload, o, args.approver, args.req)
   if (!approver || !o.recovery.canApprove) return []
-  const open = (await payload.find({ collection: o.recoveries as never, where: { and: [{ status: { equals: 'open' } }, { expiresAt: { greater_than: new Date().toISOString() } }] } as never, sort: 'requestedAt', limit: 200, depth: 0, pagination: false, overrideAccess: true })).docs as unknown as Case[]
+  let open: Case[]
+  try {
+    open = (await payload.find({ collection: o.recoveries as never, where: { and: [{ status: { equals: 'open' } }, { expiresAt: { greater_than: new Date().toISOString() } }] } as never, sort: 'requestedAt', limit: 200, depth: 0, pagination: false, overrideAccess: true })).docs as unknown as Case[]
+  } catch (error) {
+    payload.logger.warn({ err: error, msg: 'mfa: the open recoveries couldn’t be read, so none are listed' })
+    return []
+  }
   const out: RecoverySummary[] = []
   for (const doc of open) {
     if (doc.user === String(approver.id)) continue
@@ -590,7 +596,10 @@ export async function useRecovery(payload: Payload, args: { token: unknown; req?
   const linkHash = hashOf(payload, args.token)
   const started = Date.now()
   const live = [{ linkHash: { equals: linkHash } }, { status: { equals: 'approved' } }, { linkExpires: { greater_than: new Date(started).toISOString() } }]
-  const found = (await payload.find({ collection: o.recoveries as never, where: { and: live } as never, limit: 1, depth: 0, pagination: false, overrideAccess: true })).docs[0] as unknown as Case | undefined
+  // A read that fails says nothing about the link, so nothing is moved and the link is left as it is.
+  const read = await cases.first(payload, o, { and: live })
+  if (read === FAILED) return 'failed'
+  const found = read ?? undefined
   if (!found) return 'expired'
   if (found.how !== 'link') {
     // The approver is checked again: someone who lost the right to approve since then can't have their link used.
