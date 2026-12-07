@@ -1,0 +1,118 @@
+name: Merge bot
+
+# K989 (D418, D419). Merges one pull request, as extantape-merge-bot, only when:
+#   - the PR is open, not a draft, targets main, and its head is still the SHA the caller names;
+#   - CI on that head is green (leak-check passed; test passed, or was skipped as docs-only with changes passed);
+#   - the latest security-review commit status on that head is success and was posted by the owner's account;
+#   - the PR touches nothing under .github/ (workflow changes stay with the owner).
+# The merge itself passes the same SHA, so a push between the checks and the merge makes GitHub refuse it.
+# The merge is a plain merge commit (D419), never a squash.
+# Never checks out or runs PR code. The app key lives in the merge-bot environment, which only main can use.
+# Trigger: gh workflow run merge-bot.yml --ref main -f pr=<number> -f head_sha=<full sha>
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: number
+      head_sha:
+        description: Full 40-character head SHA the security review passed
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: merge-bot-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    # The environment's main-only rule is the real guard; this line makes a wrong ref or caller stop before it.
+    if: github.ref == 'refs/heads/main' && vars.REVIEW_STATUS_CREATOR != '' && github.triggering_actor == vars.REVIEW_STATUS_CREATOR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: merge-bot
+    permissions: {}
+    steps:
+      - name: Check inputs
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]] || { echo "::error::pr must be a number"; exit 1; }
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head_sha must be a full 40-character SHA"; exit 1; }
+
+      - name: App token for this repo only
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: read
+          permission-checks: read
+
+      - name: Verify and merge
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          OWNER_LOGIN: ${{ vars.REVIEW_STATUS_CREATOR }}
+          OWNER_ID: '11632652'
+        run: |
+          set -euo pipefail
+          [[ -n "$OWNER_LOGIN" ]] || { echo "::error::REVIEW_STATUS_CREATOR is empty; refusing"; exit 1; }
+          refuse() { echo "::error::Not merged: $*"; echo "Not merged (PR #$PR): $*" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+
+          pr_json="$(gh api "repos/$REPO/pulls/$PR")"
+          [[ "$(jq -r .state <<<"$pr_json")" == open ]]           || refuse "PR is not open"
+          [[ "$(jq -r .draft <<<"$pr_json")" == false ]]          || refuse "PR is a draft"
+          [[ "$(jq -r .base.ref <<<"$pr_json")" == "$DEFAULT_BRANCH" ]] || refuse "PR does not target $DEFAULT_BRANCH"
+          [[ "$(jq -r .head.sha <<<"$pr_json")" == "$HEAD_SHA" ]] || refuse "PR head moved since the review (now $(jq -r .head.sha <<<"$pr_json"))"
+
+          # The file list goes into a variable first: a failed listing stops the run (set -e), and grep never
+          # sits in a pipe, so it cannot end the listing early with SIGPIPE.
+          files="$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+                     --jq '.[] | "F " + .filename, (if .previous_filename then "P " + .previous_filename else empty end)')" \
+            || refuse "could not list the PR's files"
+          listed="$(grep -c '^F ' <<<"$files" || true)"
+          changed="$(jq -r .changed_files <<<"$pr_json")"
+          [[ "$changed" =~ ^[0-9]+$ ]] || refuse "could not read the PR's changed file count"
+          [[ "$changed" -le "$listed" ]] || refuse "PR has $changed changed files but only $listed were listed"
+          if grep -q '^[FP] \.github/' <<<"$files"; then
+            refuse "PR changes .github/; the owner merges those"
+          fi
+
+          # Latest security-review status on this exact SHA (the API lists newest first).
+          review="$(gh api "repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100" \
+                     --jq '[.[] | select(.context == "security-review")][0] // {}')"
+          [[ "$(jq -r '.state // "none"' <<<"$review")" == success ]] || refuse "no successful security-review status on $HEAD_SHA"
+          [[ "$(jq -r '.creator.login // ""' <<<"$review")" == "$OWNER_LOGIN" && \
+             "$(jq -r '.creator.id // 0' <<<"$review")" == "$OWNER_ID" ]] \
+            || refuse "security-review status was not posted by the owner's account"
+
+          # CI on this exact SHA, from GitHub Actions only, latest run of each check.
+          checks="$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?filter=latest&per_page=100" \
+                     --jq '.check_runs[] | select(.app.slug == "github-actions") | {name, status, conclusion}' | jq -s .)" \
+            || refuse "could not read the check runs"
+          concl() { jq -r --arg n "$1" '[.[] | select(.name == $n)][0] | if . == null then "missing" elif .status != "completed" then "pending" else .conclusion end' <<<"$checks"; }
+          bad="$(jq -r '[.[] | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not)) | .name] | join(", ")' <<<"$checks")"
+          [[ -z "$bad" ]] || refuse "checks not green: $bad"
+          [[ "$(concl leak-check)" == success ]] || refuse "leak-check is $(concl leak-check)"
+          case "$(concl test)" in
+            success) ;;
+            skipped) [[ "$(concl changes)" == success ]] || refuse "test skipped but changes is $(concl changes)" ;;
+            *) refuse "test is $(concl test)" ;;
+          esac
+
+          # Merge with the reviewed SHA pinned: GitHub answers 409 if the head moved after the checks above.
+          merged="$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f sha="$HEAD_SHA" -f merge_method=merge --jq .sha)" \
+            || refuse "GitHub refused the merge (head moved, conflict, or rules)"
+          echo "Merged PR #$PR (head $HEAD_SHA) as $merged" | tee -a "$GITHUB_STEP_SUMMARY"
