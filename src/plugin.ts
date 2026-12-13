@@ -445,7 +445,9 @@ function makePage(given: Resolved['pageTheme']) {
     const light = pageColors(theme.light)
     const dark = pageColors(theme.dark, light)
     const variables = ({ background, text, accent }: typeof DEFAULT_PAGE_COLORS) => `--bg:${background};--ink:${text};--accent:${accent}`
-    palette = `:root{${theme.dark && typeof theme.dark === 'object' ? 'color-scheme:light dark;' : ''}${variables(light)}}@media (prefers-color-scheme: dark){:root{${variables(dark)}}}`
+    // Only ask for dark browser controls when the dark palette really differs from the light one.
+    const scheme = variables(dark) !== variables(light) ? 'color-scheme:light dark;' : ''
+    palette = `:root{${scheme}${variables(light)}}@media (prefers-color-scheme: dark){:root{${variables(dark)}}}`
   }
   const { background, text, accent } = theme
     ? { background: 'var(--bg)', text: 'var(--ink)', accent: 'var(--accent)' }

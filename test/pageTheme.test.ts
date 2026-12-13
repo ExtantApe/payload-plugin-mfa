@@ -78,7 +78,7 @@ describe('cancel page theme', () => {
     const colors = { background: value, text: value, accent: value }
     const html = await (await open({ light: colors, dark: colors })).text()
     const defaults = '--bg:#fff;--ink:#1a1a1a;--accent:#8a1c1c'
-    expectPalette(html, defaults, defaults)
+    expectPalette(html, defaults, defaults, false)
     expect(html).not.toContain(String(invalid))
   })
 
@@ -90,7 +90,7 @@ describe('cancel page theme', () => {
 
   it('sends a palette with an invalid color to its fallback whole: the light palette for dark, the defaults for light', async () => {
     const html = await (await open({ light: theme.light, dark: { background: 'red', text: '#fff' } })).text()
-    expectPalette(html, light, light)
+    expectPalette(html, light, light, false)
     const bad = await (await open({ light: { background: '#000', text: 'red', accent: '#456' } })).text()
     const defaults = '--bg:#fff;--ink:#1a1a1a;--accent:#8a1c1c'
     expectPalette(bad, defaults, defaults, false)
@@ -102,6 +102,7 @@ describe('cancel page theme', () => {
     const lightOnly = await (await open({ light: theme.light })).text()
     expect(lightOnly).not.toContain('color-scheme:light dark')
     expect(await (await open(theme)).text()).toContain('color-scheme:light dark')
+    for (const dark of [{}, [], { background: 'red' }]) expect(await (await open({ light: theme.light, dark } as never)).text()).not.toContain('color-scheme:light dark')
   })
 
   it.each([
