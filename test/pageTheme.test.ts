@@ -44,8 +44,8 @@ async function press() {
   return endpoint('post', theme).handler(req)
 }
 
-function expectPalette(html: string, light: string, dark: string) {
-  expect(html).toContain(`:root{color-scheme:light dark;${light}}`)
+function expectPalette(html: string, light: string, dark: string, scheme = true) {
+  expect(html).toContain(`:root{${scheme ? 'color-scheme:light dark;' : ''}${light}}`)
   expect(html).toContain(`@media (prefers-color-scheme: dark){:root{${dark}}}`)
 }
 
@@ -85,12 +85,23 @@ describe('cancel page theme', () => {
   it('uses the light accent in both modes when it is the only color given', async () => {
     const html = await (await open({ light: { accent: '#456' } })).text()
     const colors = '--bg:#fff;--ink:#1a1a1a;--accent:#456'
-    expectPalette(html, colors, colors)
+    expectPalette(html, colors, colors, false)
   })
 
-  it('uses a fixed default for an invalid dark color and the light value for a missing dark color', async () => {
+  it('sends a palette with an invalid color to its fallback whole: the light palette for dark, the defaults for light', async () => {
     const html = await (await open({ light: theme.light, dark: { background: 'red', text: '#fff' } })).text()
-    expectPalette(html, light, '--bg:#fff;--ink:#fff;--accent:#AbC')
+    expectPalette(html, light, light)
+    const bad = await (await open({ light: { background: '#000', text: 'red', accent: '#456' } })).text()
+    const defaults = '--bg:#fff;--ink:#1a1a1a;--accent:#8a1c1c'
+    expectPalette(bad, defaults, defaults, false)
+  })
+
+  it('ignores a theme that is not an object, and only claims dark support when a dark palette is given', async () => {
+    const plain = await (await open(undefined)).text()
+    for (const odd of [true, 1, 'x', ['#fff'], () => 1]) expect(await (await open(odd as never)).text()).toBe(plain)
+    const lightOnly = await (await open({ light: theme.light })).text()
+    expect(lightOnly).not.toContain('color-scheme:light dark')
+    expect(await (await open(theme)).text()).toContain('color-scheme:light dark')
   })
 
   it.each([

@@ -2,7 +2,7 @@
 
 ## 2026-12-13: cancel page colors
 
-Gaps added to `test/pageTheme.test.ts` cover byte-for-byte default HTML, light and dark colors, ignored `muted` values, missing and invalid colors, and theme output for canceled, finished, too many tries and error responses. The tests call the endpoint handlers directly and stub the recovery operation for POST. Vitest was unavailable in the workspace.
+Gaps added to `test/pageTheme.test.ts` cover byte-for-byte default HTML, light and dark colors, ignored `muted` values, missing and invalid colors, and theme output for canceled, finished, too many tries and error responses. The tests call the endpoint handlers directly and stub the recovery operation for POST. The full suite ran and passed; a reviewer also compared ten pages with and without the option byte for byte against main. Palette fallback and odd theme values were added after review.
 
 Gaps skipped include browser rendering and live Color Theory integration. The tests use HTML strings and a matching palette shape.
 

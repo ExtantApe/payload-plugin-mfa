@@ -429,23 +429,23 @@ const PAGE_HEADERS = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Contro
 const DEFAULT_PAGE_COLORS = { background: '#fff', text: '#1a1a1a', accent: '#8a1c1c' }
 const HEX_COLOR = /^#[0-9a-f]{3}$|^#[0-9a-f]{6}$/i
 
-function pageColors(colors?: PageColors, fallback = DEFAULT_PAGE_COLORS) {
-  const color = (key: keyof typeof DEFAULT_PAGE_COLORS) => {
-    const value = colors?.[key]
-    if (value === undefined) return fallback[key]
-    return typeof value === 'string' && HEX_COLOR.test(value) ? value : DEFAULT_PAGE_COLORS[key]
-  }
-  return { background: color('background'), text: color('text'), accent: color('accent') }
+function pageColors(colors: PageColors | undefined, fallback = DEFAULT_PAGE_COLORS) {
+  const keys = ['background', 'text', 'accent'] as const
+  const given = keys.map((key) => (colors && typeof colors === 'object' ? colors[key] : undefined))
+  // Any invalid value sends the whole palette to its fallback, so a bad value can't pair a host color with a default.
+  if (given.some((value) => value !== undefined && !(typeof value === 'string' && HEX_COLOR.test(value)))) return fallback
+  return { background: given[0] ?? fallback.background, text: given[1] ?? fallback.text, accent: given[2] ?? fallback.accent }
 }
 
 /** A small page in plain HTML, with optional colors checked before they enter the stylesheet. */
-function makePage(theme: Resolved['pageTheme']) {
+function makePage(given: Resolved['pageTheme']) {
+  const theme = given && typeof given === 'object' && !Array.isArray(given) ? given : undefined
   let palette = ''
   if (theme) {
     const light = pageColors(theme.light)
     const dark = pageColors(theme.dark, light)
     const variables = ({ background, text, accent }: typeof DEFAULT_PAGE_COLORS) => `--bg:${background};--ink:${text};--accent:${accent}`
-    palette = `:root{color-scheme:light dark;${variables(light)}}@media (prefers-color-scheme: dark){:root{${variables(dark)}}}`
+    palette = `:root{${theme.dark && typeof theme.dark === 'object' ? 'color-scheme:light dark;' : ''}${variables(light)}}@media (prefers-color-scheme: dark){:root{${variables(dark)}}}`
   }
   const { background, text, accent } = theme
     ? { background: 'var(--bg)', text: 'var(--ink)', accent: 'var(--accent)' }

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Security release: no. Host action: none. Optional `pageTheme` supplies light and dark colors for the standalone cancel page and its results. Added tests for byte-for-byte default HTML, both palettes, partial palettes, invalid colors and four POST outcomes. The suite could not run in this workspace because Vitest was unavailable. Browser rendering and live Color Theory integration were skipped.
+- Security release: no. Host action: none. Optional `pageTheme` supplies light and dark colors for the standalone cancel page and its results. A palette with any invalid color falls back whole (light to the defaults, dark to the light palette), so a bad value can't leave unreadable text. The plugin uses the host's colors as given and does not check their contrast; check an exact-mode Color Theory accent yourself. Tested: 15 new tests in `test/pageTheme.test.ts` (default page unchanged, both palettes, partial and invalid palettes, odd theme values, four POST outcomes); full suite passed. Not tested: in a browser, or with Color Theory running.
 
 - `useRecovery` answers `failed` when the read that looks up the link throws, instead of throwing out of the call. Nothing is moved, so the link works on the next press. `listRecoveries` returns an empty list when its read throws. The error when the check before an approval is recorded can't be read now says nothing was approved.
 
