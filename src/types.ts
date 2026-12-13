@@ -149,6 +149,8 @@ export type RecoveryOptions = {
   enrollHours?: number
 }
 
+export type PageColors = { background?: string; text?: string; accent?: string; muted?: string }
+
 export type MfaOptions = {
   /** The auth collection. Default `users`. */
   users?: string
@@ -191,10 +193,12 @@ export type MfaOptions = {
   recovery?: RecoveryOptions
   /** Add `POST /api/<users>/mfa/login` for sites without server actions. Default false. */
   endpoint?: boolean
+  /** Colors the cancel page only. Color Theory's `pageColors(theme)` fits this option. */
+  pageTheme?: { light?: PageColors; dark?: PageColors }
 }
 
 export type Resolved = Required<Pick<MfaOptions, 'users' | 'issuer' | 'rememberHours' | 'emailBlockHours' | 'emailCodeMinutes' | 'endpoint'>> &
-  Pick<MfaOptions, 'requiredFor' | 'limit' | 'clientAddress' | 'sendEmailCode' | 'onEvent' | 'legacyUserField'> & {
+  Pick<MfaOptions, 'requiredFor' | 'limit' | 'clientAddress' | 'sendEmailCode' | 'onEvent' | 'legacyUserField' | 'pageTheme'> & {
     stateSlug: string
     keyDerivation: { salt: string; info: string }
     limits: { code: number; emailCode: number; passkey: number; recovery: number; cancel: number; windowMinutes: number }

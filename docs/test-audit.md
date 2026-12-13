@@ -1,5 +1,11 @@
 # Test audit
 
+## 2026-12-13: cancel page colors
+
+Gaps added to `test/pageTheme.test.ts` cover byte-for-byte default HTML, light and dark colors, ignored `muted` values, missing and invalid colors, and theme output for canceled, finished, too many tries and error responses. The tests call the endpoint handlers directly and stub the recovery operation for POST. The full suite ran and passed; a reviewer also compared ten pages with and without the option byte for byte against main. Palette fallback and odd theme values were added after review.
+
+Gaps skipped include browser rendering and live Color Theory integration. The tests use HTML strings and a matching palette shape.
+
 ## 2026-12-02: recovery reads that fail answer failed or an empty list
 
 Promises from the README's Approve or decline and Use lines: `useRecovery` answers `failed` when the read that looks up the link throws, and moves nothing; `listRecoveries` returns `[]` when its read throws; the error before an approval is recorded says nothing was approved. Covered by `test/recovery.test.ts > a read that fails` (2 tests, 70 for recovery, 168 in the suite), on real Payload 3.92 and in-memory MongoDB with the read made to throw. Both fail on the code before the change.
