@@ -28,7 +28,7 @@ import {
   withSession,
 } from './core.js'
 import { MfaRefused } from './core.js'
-import type { Resolved, MfaOptions, MfaState, MfaUser } from './types.js'
+import type { Resolved, MfaOptions, MfaState, MfaUser, PageColors } from './types.js'
 
 /** Same answer as a wrong password to anyone reading the API; the site's own form reads `mfa`. */
 export class MfaError extends AuthenticationError {
@@ -426,12 +426,38 @@ function passkeyEndpoints(o: Resolved): Endpoint[] {
 
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/
 const PAGE_HEADERS = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" }
-/** A small page in plain HTML. Every value put in it is fixed text or a token already checked to be URL-safe. */
-const page = (title: string, body: string, status = 200) =>
-  new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font:1.0625rem/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1.25rem;color:#1a1a1a;background:#fff}h1{font-size:1.375rem}button{font:inherit;padding:.625rem 1.25rem;border-radius:.375rem;border:1px solid #8a1c1c;background:#8a1c1c;color:#fff;cursor:pointer}button:focus-visible{outline:3px solid #1a5fb4;outline-offset:2px}</style></head><body><main><h1>${title}</h1>${body}</main></body></html>`,
-    { status, headers: PAGE_HEADERS },
-  )
+const DEFAULT_PAGE_COLORS = { background: '#fff', text: '#1a1a1a', accent: '#8a1c1c' }
+const HEX_COLOR = /^#[0-9a-f]{3}$|^#[0-9a-f]{6}$/i
+
+function pageColors(colors?: PageColors, fallback = DEFAULT_PAGE_COLORS) {
+  const color = (key: keyof typeof DEFAULT_PAGE_COLORS) => {
+    const value = colors?.[key]
+    if (value === undefined) return fallback[key]
+    return typeof value === 'string' && HEX_COLOR.test(value) ? value : DEFAULT_PAGE_COLORS[key]
+  }
+  return { background: color('background'), text: color('text'), accent: color('accent') }
+}
+
+/** A small page in plain HTML, with optional colors checked before they enter the stylesheet. */
+function makePage(theme: Resolved['pageTheme']) {
+  let palette = ''
+  if (theme) {
+    const light = pageColors(theme.light)
+    const dark = pageColors(theme.dark, light)
+    const variables = ({ background, text, accent }: typeof DEFAULT_PAGE_COLORS) => `--bg:${background};--ink:${text};--accent:${accent}`
+    palette = `:root{color-scheme:light dark;${variables(light)}}@media (prefers-color-scheme: dark){:root{${variables(dark)}}}`
+  }
+  const { background, text, accent } = theme
+    ? { background: 'var(--bg)', text: 'var(--ink)', accent: 'var(--accent)' }
+    : DEFAULT_PAGE_COLORS
+  const focus = theme ? text : '#1a5fb4'
+  const style = `${palette}body{font:1.0625rem/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1.25rem;color:${text};background:${background}}h1{font-size:1.375rem}button{font:inherit;padding:.625rem 1.25rem;border-radius:.375rem;border:1px solid ${accent};background:${accent};color:${background};cursor:pointer}button:focus-visible{outline:3px solid ${focus};outline-offset:2px}`
+  return (title: string, body: string, status = 200) =>
+    new Response(
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>${style}</style></head><body><main><h1>${title}</h1>${body}</main></body></html>`,
+      { status, headers: PAGE_HEADERS },
+    )
+}
 
 /** The page's own path with no query, for the form to post to. Only plain path characters are kept, else `cancel`. */
 const barePath = (req: PayloadRequest) => {
@@ -447,7 +473,8 @@ const barePath = (req: PayloadRequest) => {
  * The holder's cancel page, for sites that turn on `endpoint`. Opening it (GET) only shows a button and looks nothing
  * up, so a mail scanner that opens the link changes nothing. The button posts the token, and only that cancels.
  */
-function cancelEndpoints(): Endpoint[] {
+function cancelEndpoints(o: Resolved): Endpoint[] {
+  const page = makePage(o.pageTheme)
   const path = '/mfa/recovery/cancel'
   const unknown = () => page('This link doesn’t work', '<p>It may have been used already, or its time has passed. If someone is trying to reset two-step sign-in on your account and you didn’t ask, tell the site’s staff.</p>')
   return [
@@ -507,6 +534,7 @@ export const mfa =
       emailBlockHours: options.emailBlockHours ?? 24,
       emailCodeMinutes: options.emailCodeMinutes ?? 10,
       endpoint: options.endpoint ?? false,
+      pageTheme: options.pageTheme,
       requiredFor: options.requiredFor,
       limit: options.limit,
       clientAddress: options.clientAddress,
@@ -580,7 +608,7 @@ export const mfa =
                   beforeOperation: [...(c.hooks?.beforeOperation ?? []), beforeOperation],
                   afterOperation: [...(c.hooks?.afterOperation ?? []), afterOperation],
                 },
-                endpoints: [...(c.endpoints || []), ...(o.endpoint ? [loginEndpoint(o), ...(o.passkeyConfig ? passkeyEndpoints(o) : []), ...(o.recovery ? cancelEndpoints() : [])] : [])],
+                endpoints: [...(c.endpoints || []), ...(o.endpoint ? [loginEndpoint(o), ...(o.passkeyConfig ? passkeyEndpoints(o) : []), ...(o.recovery ? cancelEndpoints(o) : [])] : [])],
               },
         ),
         stateCollection(o),

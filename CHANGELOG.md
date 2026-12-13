@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Security release: no. Host action: none. Optional `pageTheme` supplies light and dark colors for the standalone cancel page and its results. Added tests for byte-for-byte default HTML, both palettes, partial palettes, invalid colors and four POST outcomes. The suite could not run in this workspace because Vitest was unavailable. Browser rendering and live Color Theory integration were skipped.
+
 - `useRecovery` answers `failed` when the read that looks up the link throws, instead of throwing out of the call. Nothing is moved, so the link works on the next press. `listRecoveries` returns an empty list when its read throws. The error when the check before an approval is recorded can't be read now says nothing was approved.
 
 Tested: 2 new tests (168 in all) on in-memory MongoDB with made-up accounts, failing the read in each function; both fail on the previous code. Not tested: a real database outage.
